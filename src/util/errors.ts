@@ -21,6 +21,10 @@ export class CassqlError extends Error {
 
   static [Symbol.hasInstance](instance: unknown): boolean {
     if (Function.prototype[Symbol.hasInstance].call(this, instance)) return true;
+    // The cross-copy fallback applies only to cassql's own classes (each declares its own
+    // `kind`). A user subclass without its own `kind` would otherwise inherit its parent's and
+    // match every plain parent instance — so it keeps plain prototype semantics.
+    if (!Object.prototype.hasOwnProperty.call(this, "kind")) return false;
     const kinds = (instance as Record<symbol, unknown> | null | undefined)?.[KINDS];
     return Array.isArray(kinds) && kinds.includes((this as unknown as { kind: string }).kind);
   }

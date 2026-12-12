@@ -40,4 +40,13 @@ describe("cross-copy instanceof (dual package / duplicate installs)", () => {
     expect(e).toBeInstanceOf(a.CassqlValidationError);
     expect(e.name).toBe("AppError");
   });
+
+  it("a plain parent error is NOT an instance of a user subclass, and siblings do not match", async () => {
+    class AppError extends a.CassqlValidationError {}
+    class OtherAppError extends a.CassqlValidationError {}
+    expect(new a.CassqlValidationError("lib") instanceof AppError).toBe(false);
+    expect(new OtherAppError("o") instanceof AppError).toBe(false);
+    const b = (await import("../src/util/errors?second-copy")) as typeof a;
+    expect(new b.CassqlValidationError("other copy") instanceof AppError).toBe(false);
+  });
 });

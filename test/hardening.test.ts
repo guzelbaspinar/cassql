@@ -5,6 +5,7 @@ import { coerceBindValue } from "../src/util/bind";
 import { describeInput, ownProps } from "../src/util/validate";
 import {
   Model,
+  op,
   upd,
   CassqlNotAppliedError,
   CassqlValidationError,
@@ -44,11 +45,33 @@ describe("validate helpers", () => {
     expect(describeInput("x".repeat(500)).length).toBeLessThan(100);
   });
 
-  it("ownProps ignores inherited keys and rejects non-objects", () => {
-    const o = ownProps(Object.create({ inherited: true }) as Record<string, unknown>);
-    expect(o.inherited).toBeUndefined();
+  it("ownProps keeps options from custom prototypes, never from Object.prototype, and rejects non-objects", () => {
+    const fromDefaults = ownProps(Object.create({ inherited: true, shadowed: 1 }, { shadowed: { value: 2, enumerable: true } }) as Record<string, unknown>);
+    expect(fromDefaults.inherited).toBe(true);
+    expect(fromDefaults.shadowed).toBe(2);
+    class Opts {
+      limit = 3;
+      redactParams(p: unknown[]) {
+        return p.map(() => "x");
+      }
+    }
+    const fromClass = ownProps(new Opts() as unknown as Record<string, unknown>);
+    expect(fromClass.limit).toBe(3);
+    expect(typeof fromClass.redactParams).toBe("function");
+    expect(fromClass.constructor).toBeUndefined();
+    (Object.prototype as any).pollutedOpt = true;
+    try {
+      expect(ownProps({ a: 1 } as Record<string, unknown>).pollutedOpt).toBeUndefined();
+    } finally {
+      delete (Object.prototype as any).pollutedOpt;
+    }
     expect(ownProps(null)).toEqual({});
     expect(() => buildSelectQuery("t", {}, [], "x" as any)).toThrow(CassqlValidationError);
+  });
+
+  it("describeInput survives toJSON() returning undefined", () => {
+    expect(describeInput({ toJSON: () => undefined })).toBe("[object]");
+    expect(() => buildSelectQuery("t", {}, [{ toJSON() {} } as any])).toThrow(CassqlValidationError);
   });
 
   it("redactAllParams masks every value", () => {
@@ -204,5 +227,48 @@ describe("remaining branches", () => {
     expect(buildUpdateQuery("t", { l: upd.append(nullProto) }, { id: 1 }).params[0]).toBe(nullProto);
     expect(buildUpdateQuery("t", { l: upd.append({ a: 1 }) }, { id: 1 }).params[0]).toEqual({ a: 1 });
     expect(buildUpdateQuery("t", { l: upd.append(new Date(0)) }, { id: 1 }).params[0]).toEqual([new Date(0)]);
+  });
+});
+
+describe("review fixes", () => {
+  it("a redactParams class method is honoured and a non-function is rejected", async () => {
+    const client = mockClient();
+    client.execute.mockRejectedValue(new TypeError("Expected Number, obtained 'pw-123'"));
+    const error = vi.fn();
+    class Opts {
+      redactParams(p: unknown[]) {
+        return p.map(() => "***");
+      }
+    }
+    const err = await new Model("t", client as any, { info() {}, warn() {}, error }, new Opts() as any)
+      .find({ id: "pw-123" as any })
+      .catch((e) => e);
+    expect(err.message).not.toContain("pw-123");
+    expect(JSON.stringify(error.mock.calls)).not.toContain("pw-123");
+    expect(() => new Model("t", client as any, undefined, { redactParams: "yes" as any })).toThrow(CassqlValidationError);
+  });
+
+  it("$token: undefined is skipped in strict mode (optional cursor pattern)", () => {
+    const cursor: number | undefined = undefined;
+    expect(
+      buildSelectQuery("t", { status: "x", $token: cursor === undefined ? undefined : op.token(["id"], "gt", [cursor]) }, [])
+    ).toEqual({ query: "SELECT * FROM t WHERE status = ?", params: ["x"] });
+  });
+
+  it("BATCH rejects using.ttl in buildBatch and batchExecute", async () => {
+    const client = mockClient();
+    const stmt = new Model("t", client as any).buildInsert({ id: 1 });
+    expect(() => Model.buildBatch([stmt], { using: { ttl: 60 } as any })).toThrow(CassqlValidationError);
+    await expect(Model.batchExecute(client as any, [stmt], { using: { ttl: 60 } as any })).rejects.toBeInstanceOf(
+      CassqlValidationError
+    );
+    expect(client.batch).not.toHaveBeenCalled();
+  });
+
+  it("maxRows is enforced without autoPage too", async () => {
+    const client = mockClient();
+    client.execute.mockResolvedValue({ rows: [{ id: 1 }, { id: 2 }, { id: 3 }] });
+    await expect(new Model("t", client as any).find({}, [], { maxRows: 2 })).rejects.toBeInstanceOf(CassqlValidationError);
+    expect(await new Model("t", client as any).find({}, [], { maxRows: 3 })).toHaveLength(3);
   });
 });

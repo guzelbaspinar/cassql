@@ -17,7 +17,7 @@ export interface SelectOptions extends ConditionOptions {
    * the caller deliberately acknowledges the cost. Must be a real boolean.
    */
   allowFiltering?: boolean;
-  /** Cassandra driver paging state token (base64 string or Buffer) for manual pagination. */
+  /** Paging state for manual pagination: the hex string returned as `findPage().pageState`, or a Buffer. */
   pageState?: string | Buffer;
   fetchSize?: number;
 }

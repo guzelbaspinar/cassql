@@ -53,7 +53,8 @@ live against Cassandra 4.1 / 5.0 and ScyllaDB 2026.4 (regression tests in `tests
   a throwing `onRead` destroys the stream, stops paging and rejects with that error instead
   of a `CassqlExecutionError` logged once per row.
 - **Batch (SEC-07, SEC-09):** unknown `type` values (e.g. `"LOGGED"`) throw instead of silently
-  sending an UNLOGGED batch; `batchExecute` now applies `using.timestamp`; batch statements
+  sending an UNLOGGED batch; `batchExecute` now applies `using.timestamp` and rejects
+  `using.ttl` (CQL BATCH supports `USING TIMESTAMP` only — set TTL per statement); batch statements
   must each be a single `INSERT` / `UPDATE` / `DELETE` with a string query and array params.
 - **Prototype pollution gadget (SEC-10):** options and `$token` / `$or` are read from own
   properties only.

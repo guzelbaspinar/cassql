@@ -19,6 +19,7 @@ export function describeInput(v: unknown, max = 64): string {
   } catch {
     s = Array.isArray(v) ? "[array]" : `[${typeof v}]`;
   }
+  if (typeof s !== "string") s = `[${typeof v}]`; // e.g. an object whose toJSON() returns undefined
   // eslint-disable-next-line no-control-regex
   s = s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
   return s.length > max ? `${s.slice(0, max)}…(${s.length} chars)` : s;
@@ -91,8 +92,10 @@ export function assertTimestamp(name: string, v: unknown): number | bigint {
 }
 
 /**
- * Copies only own enumerable properties into a null-prototype object, so options read
- * from it can never resolve to a polluted `Object.prototype` member.
+ * Copies options into a null-prototype object. Own enumerable properties are copied, plus
+ * properties inherited from *custom* prototypes (class instances, `Object.create(defaults)`,
+ * class methods such as a `redactParams()` method) — but never anything inherited from
+ * `Object.prototype`, so a polluted `Object.prototype` can never turn an option on.
  */
 export function ownProps<T extends object>(obj: T | undefined | null): Partial<T> {
   const out = Object.create(null) as Partial<T>;
@@ -100,7 +103,14 @@ export function ownProps<T extends object>(obj: T | undefined | null): Partial<T
   if (typeof obj !== "object") {
     throw new CassqlValidationError(`options must be an object, got ${describeInput(obj)}`);
   }
-  for (const k of Object.keys(obj)) (out as Record<string, unknown>)[k] = (obj as Record<string, unknown>)[k];
+  const target = out as Record<string, unknown>;
+  const source = obj as Record<string, unknown>;
+  for (const k of Object.keys(obj)) target[k] = source[k];
+  for (let p = Object.getPrototypeOf(obj); p !== null && p !== Object.prototype; p = Object.getPrototypeOf(p)) {
+    for (const k of Object.getOwnPropertyNames(p)) {
+      if (k !== "constructor" && !(k in target)) target[k] = source[k];
+    }
+  }
   return out;
 }
 

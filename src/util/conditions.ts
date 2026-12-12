@@ -119,7 +119,7 @@ export function buildConditionClauses(conditions: Conditions, params: unknown[],
   }
   const strict = optBoolDefault("strict", opts.strict, true);
   const maxIn = optPositiveInt("maxInListSize", opts.maxInListSize) ?? DEFAULT_MAX_IN_LIST_SIZE;
-  if (strict && hasOwn(conditions, "$token") && !isTrustedOperator(conditions.$token)) {
+  if (strict && conditions.$token !== undefined && hasOwn(conditions, "$token") && !isTrustedOperator(conditions.$token)) {
     throw new CassqlValidationError("$token is not allowed in strict mode; use { $token: op.token(columns, op, values) }");
   }
 

@@ -12,7 +12,7 @@ import { buildSelectQuery, buildCountQuery, SelectOptions, BuiltQuery } from "./
 import { buildInsertQuery, InsertOptions } from "./query/insert";
 import { buildUpdateQuery, UpdateFields, UpdateOptions } from "./query/update";
 import { buildDeleteQuery, DeleteOptions } from "./query/delete";
-import { assertBatchStatements, assertBatchType, buildBatchQuery, BatchOptions } from "./query/batch";
+import { assertBatchStatements, assertBatchType, assertBatchUsing, buildBatchQuery, BatchOptions } from "./query/batch";
 import { noopLogger, type Logger } from "./client";
 import { coerceBindParams, coerceBindValue } from "./util/bind";
 import {
@@ -44,9 +44,10 @@ export interface ExecOptions {
   /** Follow `pageState` until exhausted and return every row (must be a real boolean). */
   autoPage?: boolean;
   /**
-   * Upper bound on rows accumulated by `autoPage`. When exceeded the call rejects with
-   * `CassqlValidationError` instead of buffering an unbounded result set. Without it (or a
-   * `limit`), `autoPage` loads the whole result into memory.
+   * Upper bound on rows a call may buffer (with or without `autoPage`). When exceeded the call
+   * rejects with `CassqlValidationError` instead of returning an unbounded result set. Without
+   * it (or a `limit`), `autoPage` loads the whole result into memory. Not used by `stream`,
+   * which never buffers rows.
    */
   maxRows?: number;
 }
@@ -117,6 +118,9 @@ export class Model<T extends object = Row> {
     this.client = client;
     this.logger = logger;
     const o = ownProps(options);
+    if (o.redactParams !== undefined && typeof o.redactParams !== "function") {
+      throw new CassqlValidationError("redactParams must be a function (params: unknown[]) => unknown[]");
+    }
     this.redactParams = o.redactParams;
     this.strict = optBoolDefault("strict", o.strict, true);
     this.maxInListSize = optPositiveInt("maxInListSize", o.maxInListSize);
@@ -303,6 +307,7 @@ export class Model<T extends object = Row> {
     const o = ownProps(options);
     const type = assertBatchType(o.type);
     const consistency = optConsistency(o.consistency);
+    assertBatchUsing(o.using);
     const using = ownProps(o.using);
     const timestamp =
       using.timestamp === undefined ? undefined : coerceBindValue(assertTimestamp("using.timestamp", using.timestamp));
@@ -371,6 +376,9 @@ export class Model<T extends object = Row> {
           ...driverOpts,
           pageState: initialPageState,
         });
+        if (maxRows !== undefined && (result?.rows?.length ?? 0) > maxRows) {
+          throw new CassqlValidationError(`query returned more than maxRows (${maxRows}) rows; narrow it or lower fetchSize`);
+        }
         return { rows: result?.rows as Row[] | undefined, pageState: result?.pageState };
       }
 

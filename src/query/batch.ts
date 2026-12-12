@@ -27,6 +27,13 @@ export function assertBatchType(type: unknown): BatchOptions["type"] {
   return type as BatchOptions["type"];
 }
 
+/** CQL BATCH accepts `USING TIMESTAMP` only; a TTL must be set on each statement. */
+export function assertBatchUsing(using: unknown): void {
+  if (using !== undefined && using !== null && typeof using === "object" && (using as { ttl?: unknown }).ttl !== undefined) {
+    throw new CassqlValidationError("BATCH supports USING TIMESTAMP only; set using.ttl on each statement instead");
+  }
+}
+
 const DML = /^(INSERT|UPDATE|DELETE)\s/i;
 
 /**
@@ -69,6 +76,7 @@ export function buildBatchQuery(statements: BuiltQuery[], options: BatchOptions 
 
   const params: unknown[] = [];
   const kindKeyword = KIND_KEYWORD[type ?? "logged"];
+  assertBatchUsing(o.using);
   const using = buildUsingClause(o.using, params);
 
   const body = statements
