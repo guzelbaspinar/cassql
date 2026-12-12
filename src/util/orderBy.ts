@@ -20,6 +20,9 @@ export function buildOrderByClause(orderBy?: OrderBy): string {
   if (Array.isArray(orderBy)) {
     clauses = orderBy;
   } else if (isMultiColumnShape(orderBy)) {
+    if (orderBy.column.length === 0) {
+      throw new CassqlValidationError("orderBy.column must not be an empty array");
+    }
     clauses = orderBy.column.map((col) => ({ column: col, order: orderBy.order }));
   } else {
     clauses = [orderBy];

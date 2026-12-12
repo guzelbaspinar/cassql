@@ -5,12 +5,17 @@ import { CassqlValidationError } from "../src/util/errors";
 describe("assertValidIdentifier", () => {
   it("accepts normal identifiers", () => {
     expect(assertValidIdentifier("symbol", "x")).toBe("symbol");
-    expect(assertValidIdentifier("_private_col", "x")).toBe("_private_col");
+    expect(assertValidIdentifier("private_col_", "x")).toBe("private_col_");
     expect(assertValidIdentifier("col123", "x")).toBe("col123");
   });
 
   it("rejects identifiers starting with a digit", () => {
     expect(() => assertValidIdentifier("1col", "x")).toThrow(CassqlValidationError);
+  });
+
+  it("rejects identifiers starting with an underscore (CQL IDENT starts with a letter)", () => {
+    expect(() => assertValidIdentifier("_hidden", "x")).toThrow(/must start with a letter/);
+    expect(() => assertValidIdentifier("__proto__", "x")).toThrow(CassqlValidationError);
   });
 
   it("rejects empty / non-string input", () => {

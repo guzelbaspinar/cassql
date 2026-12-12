@@ -42,8 +42,22 @@ ScyllaDB notes:
 
 - Recent ScyllaDB versions create keyspaces with tablets, which reject `SimpleStrategy`; use
   `NetworkTopologyStrategy` (e.g. `{'class': 'NetworkTopologyStrategy', 'datacenter1': 1}`).
-- ScyllaDB reserves a few extra keywords (`DEFAULT`, `CAST`, `ANN`); cassql rejects them as
-  identifiers on every server so the same code behaves identically on Cassandra and ScyllaDB.
+- ScyllaDB reserves a few extra keywords (`DEFAULT`, `CAST`, `ANN`, `CONCURRENCY`,
+  `SCYLLA_TIMEUUID_LIST_INDEX`); cassql rejects them as identifiers on every server so the same
+  code behaves identically on Cassandra and ScyllaDB.
+- ScyllaDB limits a partition-key `IN` to **100** values by default
+  (`max-partition-key-restrictions-per-query`), while cassql's default `maxInListSize` is 2000.
+  Set `maxInListSize: 100` (Model or per call) to get a `CassqlValidationError` instead of a
+  server error.
+- ScyllaDB rejects a `USING TIMESTAMP` more than 3 days in the future (`restrict_future_timestamp`).
+- A conditional write that is not applied returns `[applied]: false` plus every selected column
+  (as `null` when the row does not exist) on ScyllaDB; cassql's `{ applied, existing }` covers both.
+
+Server constraints (cassql generates the right CQL; the server refuses it by design): `op.ne`
+works only in an LWT `if`, not in a `SELECT` `WHERE`; `ORDER BY` only on clustering columns
+in their declared (or fully reversed) order; filtering a non-key column needs
+`allowFiltering: true`; TTL is at most 20 years; a list index must exist; counters cannot be in
+a LOGGED batch; a conditional batch must stay within one partition.
 
 ## Quick start
 
@@ -103,7 +117,8 @@ The design priority is staying injection-resistant:
    `USING TTL/TIMESTAMP` and `LIMIT` / `PER PARTITION LIMIT` values use `?` bind markers
    and are sent to the driver with `{ prepare: true }` as prepared statements.
 2. **Identifiers (table, column, keyspace names) are strictly validated.** Before
-   names appear in query text, they must match `/^[a-zA-Z_][a-zA-Z0-9_]*$/`, stay
+   names appear in query text, they must match `/^[a-zA-Z][a-zA-Z0-9_]*$/` (CQL's
+   unquoted identifier: a letter first, so `_x` and `1x` are rejected), stay
    within 128 characters, and not be CQL reserved words (`assertValidIdentifier`).
    This closes an injection vector many ORM-style libraries skip: column names from
    user input (`attributes`, `orderBy.column`, `insert` / `update` field names, etc.)
@@ -186,13 +201,28 @@ combine it with raw request values.
   allowlist; an empty array returns every column, sensitive ones included.
 - **`conditions: {}` means no `WHERE`.** `find`, `count` and `stream` read the whole table
   (no `ALLOW FILTERING` needed). `update` / `delete` require at least one column condition.
+  A condition whose value is `undefined` (`{ id: req.user?.id }`) throws instead of being
+  dropped, so it can never widen a query.
+- **Empty lists never widen a write:** an empty LWT `if: {}` and an empty
+  `delete(..., { columns: [] })` throw instead of becoming an unconditional write / a
+  whole-row delete.
 - **Mass assignment:** `insert(req.body)` / `update(req.body, ...)` let a client write any
   column (e.g. `is_admin`). Pick fields with an allowlist.
 - **`$in` size:** the default cap is 2000 values (`DEFAULT_MAX_IN_LIST_SIZE`). A single large
   `IN` on a partition key can time out a coordinator; when clients can influence it, set
   `maxInListSize` (e.g. `100`) on the Model or per call.
 - **`autoPage`** loads the whole result into memory unless bounded by `limit` or
-  **`maxRows`** (exceeding `maxRows` rejects with `CassqlValidationError`).
+  **`maxRows`** (exceeding `maxRows` rejects with `CassqlValidationError`; the page size is
+  capped at `maxRows + 1`, so no page buffers more). For manual paging (`findPage`,
+  `stream` with `autoPage: false`) keep `fetchSize` ≤ `maxRows`, otherwise a full page is
+  rejected.
+- **`bigint` values** must fit a CQL `bigint` (-2^63 .. 2^63-1); anything outside throws
+  instead of silently wrapping (e.g. `2n ** 64n + 5n` would have been stored as `5`). For a
+  `varint` column pass a `types.Integer`, or enable both `encoding.useBigIntAsLong` and
+  `encoding.useBigIntAsVarint` on the driver (then every bigint is left to the driver).
+  `encoding.useBigIntAsLong` alone is supported too.
+  cassql reads these flags (and `queryOptions.fetchSize`) from `client.options`, so a wrapper
+  around the driver client must expose the real client's `options`.
 - **`USING TIMESTAMP`** must be a non-negative safe integer or `bigint` (microseconds).
   `NaN`, `Infinity`, negatives and fractions are rejected (the driver would otherwise turn
   them into `0` / `Long.MAX_VALUE`, i.e. lost or undeletable writes).
@@ -260,6 +290,8 @@ const byPrice = await Stock.find(
 { orderBy: [{ column: "date", order: "desc" }, { column: "id", order: "asc" }] } // per-column direction
 ```
 
+`orderBy: []` means no `ORDER BY`; `{ column: [] }` throws.
+
 ### `findOne(conditions, attributes, options?)`
 
 Same as `find` with `limit: 1`; returns the first row or `null`.
@@ -273,7 +305,7 @@ const page1 = await Stock.findPage({}, [], { fetchSize: 50 });
 const page2 = await Stock.findPage({}, [], { fetchSize: 50, pageState: page1.pageState });
 ```
 
-To load every page automatically in one call, pass `autoPage: true` with `fetchSize` on `find` or `raw` (cassql follows `pageState` until done). Add `maxRows` to cap how many rows may be buffered — the call rejects with `CassqlValidationError` once it is exceeded. `stream` uses the driver’s built-in paging and defaults `autoPage` to `true`.
+To load every page automatically in one call, pass `autoPage: true` with `fetchSize` on `find` or `raw` (cassql follows `pageState` until done). Add `maxRows` to cap how many rows may be buffered — the call rejects with `CassqlValidationError` once it is exceeded. `stream` follows every page by default; with `autoPage: false` it reads a single page (see below).
 
 ### `count(conditions, options?)`
 
@@ -298,6 +330,17 @@ await Stock.stream(
 );
 ```
 
+`stream` accepts the same exec options as `find` (`consistency`, `fetchSize`, `readTimeout`,
+`isIdempotent`, `pageState`, `maxRows`), validated the same way. With `maxRows`, reading more
+rows rejects with `CassqlValidationError` (and stops the stream). With `autoPage: false` only
+one page (`fetchSize` rows, starting at `pageState`) is streamed, and the promise resolves to
+the next `{ pageState }` (`{}` in the default auto-paging mode):
+
+```ts
+const { pageState } = await Stock.stream({ symbol: "GARAN" }, [], onRead, undefined, { fetchSize: 100, autoPage: false });
+await Stock.stream({ symbol: "GARAN" }, [], onRead, undefined, { fetchSize: 100, autoPage: false, pageState });
+```
+
 ### `insert(data, options?)`
 
 ```ts
@@ -309,8 +352,10 @@ const { applied, existing } = await Stock.insert(
   { ifNotExists: true }
 );
 
-// Throw when applied=false:
-await Stock.insertOrThrow({ symbol: "GARAN" }, { ifNotExists: true }); // -> CassqlNotAppliedError
+// Insert only if the row does not exist; throws CassqlNotAppliedError when it does.
+// insertOrThrow always sends IF NOT EXISTS (a lightweight transaction), so it cannot be
+// combined with using.timestamp (rejected client-side); using.ttl works.
+await Stock.insertOrThrow({ symbol: "GARAN" }); // -> CassqlNotAppliedError if it exists
 
 // TTL / TIMESTAMP
 await Stock.insert({ symbol: "GARAN" }, { using: { ttl: 3600, timestamp: Date.now() * 1000 } });
@@ -324,8 +369,9 @@ await Stock.update({ price: 1200.0, quantity: 15 }, { symbol: "GARAN" });
 // Collection updates (upd.* helpers are accepted in the default strict mode)
 await Model2.update({ tags: upd.append("new-tag") }, { id: 1 });        // list: append
 await Model2.update({ tags: upd.prepend("first") }, { id: 1 });         // list: prepend
-await Model2.update({ tagSet: upd.add("x") }, { id: 1 });               // set: add
-await Model2.update({ tagSet: upd.remove("x") }, { id: 1 });            // set/list: remove
+await Model2.update({ tagSet: upd.add("x") }, { id: 1 });               // set: add (one element or an array)
+await Model2.update({ tagSet: upd.remove("x") }, { id: 1 });            // set/list: remove (one element or an array)
+await Model2.update({ attrs: upd.add({ color: "red" }) }, { id: 1 });   // map: merge entries
 await Model2.update({ attrs: upd.mapSet("color", "red") }, { id: 1 });  // map[key] = value
 await Model2.update({ items: upd.listSetIndex(0, "x") }, { id: 1 });    // list[0] = x
 
@@ -350,7 +396,8 @@ const { applied } = await Stock.update({ price: 100 }, { id: 1 }, { if: { price:
 await Stock.delete({ symbol: "GARAN" });
 await Stock.delete({ id: op.in([4, 5, 6]) });
 
-// Delete specific columns or collection elements
+// Delete specific columns or collection elements (an empty `columns: []` throws;
+// omit `columns` to delete the whole row)
 await Model2.delete({ id: 1 }, { columns: ["price", { column: "attrs", key: "color" }] });
 
 // USING TIMESTAMP / IF EXISTS / IF
@@ -369,8 +416,16 @@ const updateStmt = OtherModel.buildUpdate({ v: 2 }, { id: 1 });
 // LOGGED batch (default: cross-partition atomicity, slower)
 await Model.batchExecute(cassClient.client, [insertStmt, updateStmt]);
 
+// Exec options: consistency, readTimeout and isIdempotent apply to a batch (validated)
+
 // UNLOGGED batch (no atomicity guarantee; faster — preferred for single partition)
 await Model.batchExecute(cassClient.client, [insertStmt, updateStmt], { type: "unlogged" });
+
+// Conditional (LWT) batch: check `applied` (false when an IF did not hold; `existing` then
+// lists the rows the server returned, one per conditional statement, with current values)
+const { applied } = await Model.batchExecute(cassClient.client, [
+  Stock.buildUpdate({ price: 100 }, { symbol: "GARAN" }, { if: { price: 90 } }),
+]);
 ```
 
 ### Raw CQL (escape hatch)

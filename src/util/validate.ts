@@ -120,3 +120,17 @@ export function isPlainObject(v: unknown): v is Record<string, unknown> {
   const proto = Object.getPrototypeOf(v);
   return proto === Object.prototype || proto === null;
 }
+
+/**
+ * A logger must provide the method the caller will invoke on failure; otherwise a query error
+ * would surface as `TypeError: logger.error is not a function` and the real error would be lost.
+ */
+export function assertLogger(logger: unknown, method: "error" | "info", context: string): void {
+  if (
+    logger === null ||
+    (typeof logger !== "object" && typeof logger !== "function") ||
+    typeof (logger as Record<string, unknown>)[method] !== "function"
+  ) {
+    throw new CassqlValidationError(`${context} must be an object with an ${method}() method, got ${describeInput(logger)}`);
+  }
+}

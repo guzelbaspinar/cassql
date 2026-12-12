@@ -1,4 +1,5 @@
 import cassandra from "cassandra-driver";
+import { CassqlValidationError } from "./util/errors";
 
 export interface Logger {
   info: (...args: unknown[]) => void;
@@ -24,6 +25,13 @@ export class CassandraClient {
   readonly client: cassandra.Client;
 
   constructor(connectionOptions: cassandra.ClientOptions, logger: Logger = noopLogger) {
+    if (
+      logger === null ||
+      (typeof logger !== "object" && typeof logger !== "function") ||
+      typeof (logger as Partial<Logger>).info !== "function"
+    ) {
+      throw new CassqlValidationError("CassandraClient logger must be an object with an info() method");
+    }
     this.client = new cassandra.Client(connectionOptions);
     this.logger = logger;
   }

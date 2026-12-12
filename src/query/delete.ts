@@ -29,17 +29,21 @@ export function buildDeleteQuery(table: string, conditions: Conditions, options:
   const o = ownProps(options);
   const ifExists = optBool("ifExists", o.ifExists);
   const condOpts: ConditionOptions = { strict: optBoolDefault("strict", o.strict, true), maxInListSize: o.maxInListSize };
-  if (ifExists && o.if) {
+  if (ifExists && o.if !== undefined) {
     throw new CassqlUnsupportedError("Use either options.ifExists or options.if, not both");
   }
   if (o.columns !== undefined && !Array.isArray(o.columns)) {
     throw new CassqlValidationError(`delete columns must be an array, got ${describeInput(o.columns)}`);
   }
+  if (o.columns !== undefined && o.columns.length === 0) {
+    // An empty selector list must never silently become a whole-row delete.
+    throw new CassqlValidationError("delete columns must not be empty (omit columns to delete the whole row)");
+  }
 
   const params: unknown[] = [];
 
   let selectClause = "";
-  if (o.columns && o.columns.length > 0) {
+  if (o.columns) {
     const parts = o.columns.map((sel) => {
       if (typeof sel === "string") {
         return column(sel, "delete column");
@@ -68,13 +72,15 @@ export function buildDeleteQuery(table: string, conditions: Conditions, options:
   let ifClause = "";
   if (ifExists) {
     ifClause = " IF EXISTS";
-  } else if (o.if) {
+  } else if (o.if !== undefined) {
     const ifParams: unknown[] = [];
     const clauses = buildConditionClauses(o.if, ifParams, condOpts);
-    if (clauses.length > 0) {
-      ifClause = ` IF ${clauses.join(" AND ")}`;
-      params.push(...ifParams);
+    if (clauses.length === 0) {
+      // An empty IF would silently turn a conditional (LWT) write into an unconditional one.
+      throw new CassqlValidationError("options.if must contain at least one condition (omit it for an unconditional write)");
     }
+    ifClause = ` IF ${clauses.join(" AND ")}`;
+    params.push(...ifParams);
   }
 
   const query = `DELETE${selectClause} FROM ${table}${usingClause}${where}${ifClause}`;
