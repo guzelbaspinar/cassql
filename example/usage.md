@@ -7,13 +7,16 @@ Reference copy-paste snippets. You do not need to run this file. For connection 
 ## Setup
 
 ```ts
-import { CassandraClient, Model } from "@guzelbaspinar/cassql";
+import { CassandraClient, Model, op, upd } from "@guzelbaspinar/cassql";
 
 const cassClient = new CassandraClient(
   { contactPoints: ["127.0.0.1"], localDataCenter: "datacenter1" },
   console
 );
 
+// Models are strict by default (2.0.0+): plain operator objects such as { $gt: 1 } throw.
+// Build operators with the trusted op.* / upd.* helpers instead — they work in strict mode
+// and a look-alike object coming from request JSON can never imitate them.
 const Stock = new Model("market.stocks", cassClient.client, console);
 const Items = new Model("market.items", cassClient.client);
 const Counters = new Model("market.counters", cassClient.client);
@@ -44,7 +47,7 @@ Typed model and queries:
 
 ```ts
 import type { FindResult } from "@guzelbaspinar/cassql";
-import { CassandraClient, Model } from "@guzelbaspinar/cassql";
+import { CassandraClient, Model, op, upd } from "@guzelbaspinar/cassql";
 
 interface StockRow {
   symbol: string;
@@ -86,11 +89,11 @@ await Stock.raw(
 
 ```ts
 { symbol: "GARAN" }
-{ symbol: { $eq: "GARAN" }, price: { $gte: 100, $lte: 200 } }
-{ id: { $in: [1, 2, 3] } }
-{ tags: { $contains: "x" } }              // list/set
-{ meta: { $containsKey: "k" } }           // map
-{ $token: { columns: ["id"], op: "$gt", value: [42] } }
+{ symbol: op.eq("GARAN"), price: op.range({ gte: 100, lte: 200 }) }
+{ id: op.in([1, 2, 3]) }
+{ tags: op.contains("x") }                // list/set
+{ meta: op.containsKey("k") }             // map
+{ $token: op.token(["id"], "gt", [42]) }
 ```
 
 ## SELECT — find / findOne / findPage / count / stream
@@ -100,7 +103,7 @@ const all = await Stock.find({}, []);
 const rows = await Stock.find({ symbol: "GARAN" }, ["symbol", "price"]);
 
 const filtered = await Stock.find(
-  { symbol: "GARAN", price: { $gte: 1000, $lte: 2000 } },
+  { symbol: "GARAN", price: op.range({ gte: 1000, lte: 2000 }) },
   ["symbol", "price"],
   {
     orderBy: { column: "trade_date", order: "desc" },
@@ -123,7 +126,7 @@ const page2 = await Stock.findPage({}, [], { fetchSize: 50, pageState: page1.pag
 const total = await Stock.count({ symbol: "GARAN" });
 
 await Stock.stream(
-  { price: { $gt: 50 } },
+  { price: op.gt(50) },
   ["symbol", "price"],
   async (row) => {
     /* handle row */
@@ -152,15 +155,15 @@ await Stock.insert({ symbol: "GARAN" }, { using: { ttl: 3600, timestamp: Date.no
 ```ts
 await Stock.update({ price: 1200.0, quantity: 15 }, { symbol: "GARAN" });
 
-await Items.update({ tags: { $append: "new-tag" } }, { id: 1 });
-await Items.update({ tags: { $prepend: "first" } }, { id: 1 });
-await Items.update({ tag_set: { $add: "x" } }, { id: 1 });
-await Items.update({ tag_set: { $remove: "x" } }, { id: 1 });
-await Items.update({ attrs: { $mapSet: { key: "color", value: "red" } } }, { id: 1 });
-await Items.update({ items: { $listSetIndex: { index: 0, value: "x" } } }, { id: 1 });
+await Items.update({ tags: upd.append("new-tag") }, { id: 1 });
+await Items.update({ tags: upd.prepend("first") }, { id: 1 });
+await Items.update({ tag_set: upd.add("x") }, { id: 1 });
+await Items.update({ tag_set: upd.remove("x") }, { id: 1 });
+await Items.update({ attrs: upd.mapSet("color", "red") }, { id: 1 });
+await Items.update({ items: upd.listSetIndex(0, "x") }, { id: 1 });
 
-await Counters.update({ hits: { $inc: 1 } }, { id: 1 });
-await Counters.update({ hits: { $inc: -1 } }, { id: 1 });
+await Counters.update({ hits: upd.inc(1) }, { id: 1 });
+await Counters.update({ hits: upd.inc(-1) }, { id: 1 });
 
 await Stock.update({ price: 100 }, { id: 1 }, { using: { ttl: 60 } });
 await Stock.update({ price: 100 }, { id: 1 }, { ifExists: true });
@@ -171,7 +174,7 @@ const { applied } = await Stock.update({ price: 100 }, { id: 1 }, { if: { price:
 
 ```ts
 await Stock.delete({ symbol: "GARAN" });
-await Stock.delete({ id: { $in: [4, 5, 6] } });
+await Stock.delete({ id: op.in([4, 5, 6]) });
 
 await Items.delete({ id: 1 }, {
   columns: ["price", { column: "attrs", key: "color" }],

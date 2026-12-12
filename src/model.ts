@@ -1,31 +1,57 @@
 import type cassandra from "cassandra-driver";
 import { assertValidTableRef } from "./util/identifiers";
-import { CassqlExecutionError, CassqlNotAppliedError, CassqlValidationError, redactParamsForLogging } from "./util/errors";
-import { Conditions } from "./util/conditions";
+import {
+  CassqlError,
+  CassqlExecutionError,
+  CassqlNotAppliedError,
+  CassqlValidationError,
+  redactParamsForLogging,
+} from "./util/errors";
+import { ConditionOptions, Conditions } from "./util/conditions";
 import { buildSelectQuery, buildCountQuery, SelectOptions, BuiltQuery } from "./query/select";
 import { buildInsertQuery, InsertOptions } from "./query/insert";
 import { buildUpdateQuery, UpdateFields, UpdateOptions } from "./query/update";
 import { buildDeleteQuery, DeleteOptions } from "./query/delete";
-import { buildBatchQuery, BatchOptions } from "./query/batch";
+import { assertBatchStatements, assertBatchType, buildBatchQuery, BatchOptions } from "./query/batch";
 import { noopLogger, type Logger } from "./client";
-import { coerceBindParams } from "./util/bind";
+import { coerceBindParams, coerceBindValue } from "./util/bind";
+import {
+  assertTimestamp,
+  optBool,
+  optBoolDefault,
+  optBoolOrUndefined,
+  optConsistency,
+  optPageState,
+  optPositiveInt,
+  ownProps,
+} from "./util/validate";
 
 export type Row = Record<string, unknown>;
 export type OnReadCallback = (row: Row) => void | Promise<void>;
 export type OnEndCallback = () => void | Promise<void>;
 
-/** Options forwarded as-is to the driver's `client.execute` (consistency, hints, etc). */
+/** Options forwarded to the driver's `client.execute` (consistency, hints, etc). */
 export interface ExecOptions {
+  /** One of `types.consistencies` (validated). */
   consistency?: cassandra.types.consistencies;
   isIdempotent?: boolean;
+  /** Positive integer page size. */
   fetchSize?: number;
+  /** The `pageState` returned by `findPage` (hex string) or a Buffer. */
   pageState?: string | Buffer;
-  /** Per-query read timeout in milliseconds (maps to the driver's `readTimeout`). */
+  /** Per-query read timeout in milliseconds, a positive integer (maps to the driver's `readTimeout`; 0 would disable it). */
   readTimeout?: number;
+  /** Follow `pageState` until exhausted and return every row (must be a real boolean). */
   autoPage?: boolean;
+  /**
+   * Upper bound on rows accumulated by `autoPage`. When exceeded the call rejects with
+   * `CassqlValidationError` instead of buffering an unbounded result set. Without it (or a
+   * `limit`), `autoPage` loads the whole result into memory.
+   */
+  maxRows?: number;
 }
 
-export interface FindResult<T extends Row = Row> {
+export interface FindResult<T extends object = Row> {
   rows: T[];
   pageState?: string;
 }
@@ -40,24 +66,68 @@ export interface Statement extends BuiltQuery {}
 export interface ModelOptions {
   /**
    * Optional redaction hook applied to `params` right before they are passed to
-   * `logger.error(...)`. Use this to mask sensitive bound values (passwords, PII, etc.)
-   * before they reach your logs / error tracker. Does not affect the raw
-   * `CassqlExecutionError.params` seen by callers — only what gets logged.
+   * `logger.error(...)`. When set, the logged driver error is also reduced to
+   * `{ name, code }` and the driver's message (which can quote a bound value) is left out
+   * of `CassqlExecutionError.message`. The error's own `.params` and `.cause` stay raw.
    */
   redactParams?: (params: unknown[]) => unknown[];
+  /**
+   * Default for every query of this Model (default **true**): plain operator objects, update
+   * operators and `$token` are rejected unless built with the trusted `op.*` / `upd.*` helpers
+   * (see `ConditionOptions.strict`). Set `false` only for a Model whose conditions / update
+   * values never come from request data.
+   */
+  strict?: boolean;
+  /** Default `$in` / `$token.value` size limit for this Model (default 2000). */
+  maxInListSize?: number;
 }
 
-export class Model<T extends Row = Row> {
+type Redactor = ((params: unknown[]) => unknown[]) | undefined;
+
+/** With a redactor configured, never hand the raw driver error (whose message may quote values) to the logger. */
+function errorForLog(error: unknown, redact: Redactor): unknown {
+  if (!redact) return error;
+  const e = Object(error) as { name?: unknown; code?: unknown };
+  return { name: e.name, code: e.code };
+}
+
+function failureMessage(prefix: string, error: unknown, redact: Redactor): string {
+  return redact ? prefix : `${prefix}: ${(error as Error)?.message}`;
+}
+
+/** Marks an exception thrown by the caller's own `onRead` callback (not by Cassandra). */
+class CallbackFailure {
+  constructor(readonly inner: unknown) {}
+}
+
+/**
+ * `T` describes a row. Both `type` aliases and `interface`s work (the constraint is `object`,
+ * so interfaces without an index signature are accepted).
+ */
+export class Model<T extends object = Row> {
   protected readonly table: string;
   protected readonly client: cassandra.Client;
   protected readonly logger: Logger;
   protected readonly redactParams?: (params: unknown[]) => unknown[];
+  protected readonly strict: boolean;
+  protected readonly maxInListSize?: number;
 
   constructor(tableName: string, client: cassandra.Client, logger: Logger = noopLogger, options: ModelOptions = {}) {
     this.table = assertValidTableRef(tableName, "Model table name");
     this.client = client;
     this.logger = logger;
-    this.redactParams = options.redactParams;
+    const o = ownProps(options);
+    this.redactParams = o.redactParams;
+    this.strict = optBoolDefault("strict", o.strict, true);
+    this.maxInListSize = optPositiveInt("maxInListSize", o.maxInListSize);
+  }
+
+  /** Per-call options merged with this Model's strict / maxInListSize defaults (own props only). */
+  private builderOpts<O extends ConditionOptions>(options: O | undefined): O {
+    const o = ownProps(options) as O;
+    if (o.strict === undefined) o.strict = this.strict;
+    if (o.maxInListSize === undefined && this.maxInListSize !== undefined) o.maxInListSize = this.maxInListSize;
+    return o;
   }
 
   // ---------------------------------------------------------------------
@@ -65,7 +135,7 @@ export class Model<T extends Row = Row> {
   // ---------------------------------------------------------------------
 
   async find(conditions: Conditions = {}, attributes: string[] = [], options: SelectOptions & ExecOptions = {}): Promise<T[]> {
-    const { query, params } = buildSelectQuery(this.table, conditions, attributes, options);
+    const { query, params } = buildSelectQuery(this.table, conditions, attributes, this.builderOpts(options));
     const result = await this.execute(query, params, options);
     return (result.rows as T[]) ?? [];
   }
@@ -76,27 +146,33 @@ export class Model<T extends Row = Row> {
     attributes: string[] = [],
     options: SelectOptions & ExecOptions = {}
   ): Promise<FindResult<T>> {
-    const { query, params } = buildSelectQuery(this.table, conditions, attributes, options);
+    const { query, params } = buildSelectQuery(this.table, conditions, attributes, this.builderOpts(options));
     const result = await this.execute(query, params, options);
     return { rows: (result.rows as T[]) ?? [], pageState: result.pageState };
   }
 
   async findOne(conditions: Conditions = {}, attributes: string[] = [], options: SelectOptions & ExecOptions = {}): Promise<T | null> {
-    const rows = await this.find(conditions, attributes, { ...options, limit: 1 });
+    const rows = await this.find(conditions, attributes, { ...ownProps(options), limit: 1 });
     return rows[0] ?? null;
   }
 
-  async count(conditions: Conditions = {}, options: Pick<SelectOptions, "allowFiltering"> & ExecOptions = {}): Promise<number> {
-    const { query, params } = buildCountQuery(this.table, conditions, options);
+  async count(
+    conditions: Conditions = {},
+    options: Pick<SelectOptions, "allowFiltering" | "strict" | "maxInListSize"> & ExecOptions = {}
+  ): Promise<number> {
+    const { query, params } = buildCountQuery(this.table, conditions, this.builderOpts(options));
     const result = await this.execute(query, params, options);
     const row = result.rows?.[0] as { count?: cassandra.types.Long | number } | undefined;
     if (!row || row.count === undefined) return 0;
     return typeof row.count === "number" ? row.count : Number(row.count);
   }
 
-  // eslint-disable-next-line @typescript-eslint/require-await -- intentionally async so that
-  // synchronous errors thrown while building the query (e.g. an invalid column name) become a
-  // rejected Promise, consistent with every other Model method, instead of a synchronous throw.
+  /**
+   * Streams rows one at a time: `onRead` is awaited before the next row is read, so an
+   * async callback never runs concurrently and the result set is never buffered. If
+   * `onRead` throws, the driver stream is destroyed (no further pages are fetched) and the
+   * promise rejects with that same error. Driver failures reject with `CassqlExecutionError`.
+   */
   async stream(
     conditions: Conditions,
     attributes: string[],
@@ -107,40 +183,38 @@ export class Model<T extends Row = Row> {
     if (typeof onRead !== "function") {
       throw new CassqlValidationError("onRead must be a function");
     }
-    const { query, params } = buildSelectQuery(this.table, conditions, attributes, options);
+    const { query, params } = buildSelectQuery(this.table, conditions, attributes, this.builderOpts(options));
+    const o = ownProps(options);
+    const autoPage = o.autoPage === undefined ? true : optBool("autoPage", o.autoPage);
+    const fetchSize = optPositiveInt("fetchSize", o.fetchSize);
+    const consistency = optConsistency(o.consistency);
 
-    const boundParams = coerceBindParams(params);
+    const stream = this.client.stream(query, coerceBindParams(params), {
+      prepare: true,
+      autoPage,
+      fetchSize,
+      consistency,
+    }) as unknown as NodeJS.ReadableStream & AsyncIterable<Row> & { destroy?: () => void };
 
-    return new Promise((resolve, reject) => {
-      const inFlight: Promise<void>[] = [];
-      const stream = this.client.stream(query, boundParams, {
-        prepare: true,
-        autoPage: options.autoPage ?? true,
-        fetchSize: options.fetchSize,
-        consistency: options.consistency,
-      });
-
-      stream.on("readable", function readableHandler(this: NodeJS.ReadableStream) {
-        let row: unknown;
-        // eslint-disable-next-line no-cond-assign
-        while ((row = this.read())) {
-          const readTask = Promise.resolve(onRead(row as Row));
-          readTask.catch((err) => stream.emit("error", err));
-          inFlight.push(readTask);
+    try {
+      for await (const row of stream) {
+        try {
+          await onRead(row);
+        } catch (cbErr) {
+          stream.destroy?.();
+          throw new CallbackFailure(cbErr);
         }
+      }
+    } catch (error) {
+      if (error instanceof CallbackFailure) throw error.inner;
+      this.logger.error("cassql stream error", {
+        query,
+        params: redactParamsForLogging(params, this.redactParams),
+        error: errorForLog(error, this.redactParams),
       });
-
-      stream.on("end", () => {
-        Promise.all(inFlight)
-          .then(() => Promise.resolve(onEnd()))
-          .then(resolve, reject);
-      });
-
-      stream.on("error", (error: Error) => {
-        this.logger.error("cassql stream error", { query, params: redactParamsForLogging(params, this.redactParams), error });
-        reject(new CassqlExecutionError("Cassandra stream error", query, params, error));
-      });
-    });
+      throw new CassqlExecutionError("Cassandra stream error", query, params, error);
+    }
+    await onEnd();
   }
 
   // ---------------------------------------------------------------------
@@ -177,7 +251,7 @@ export class Model<T extends Row = Row> {
     conditions: Conditions,
     options: UpdateOptions & ExecOptions = {}
   ): Promise<{ applied: boolean; existing?: Row }> {
-    const { query, params } = buildUpdateQuery(this.table, updateFields, conditions, options);
+    const { query, params } = buildUpdateQuery(this.table, updateFields, conditions, this.builderOpts(options));
     const result = await this.execute(query, params, options);
     if (!options.ifExists && !options.if) return { applied: true };
     const row = result.rows?.[0] as (Row & { "[applied]"?: boolean }) | undefined;
@@ -190,7 +264,7 @@ export class Model<T extends Row = Row> {
   // ---------------------------------------------------------------------
 
   async delete(conditions: Conditions, options: DeleteOptions & ExecOptions = {}): Promise<{ applied: boolean; existing?: Row }> {
-    const { query, params } = buildDeleteQuery(this.table, conditions, options);
+    const { query, params } = buildDeleteQuery(this.table, conditions, this.builderOpts(options));
     const result = await this.execute(query, params, options);
     if (!options.ifExists && !options.if) return { applied: true };
     const row = result.rows?.[0] as (Row & { "[applied]"?: boolean }) | undefined;
@@ -207,11 +281,11 @@ export class Model<T extends Row = Row> {
   }
 
   buildUpdate(updateFields: UpdateFields, conditions: Conditions, options: UpdateOptions = {}): Statement {
-    return buildUpdateQuery(this.table, updateFields, conditions, options);
+    return buildUpdateQuery(this.table, updateFields, conditions, this.builderOpts(options));
   }
 
   buildDelete(conditions: Conditions, options: DeleteOptions = {}): Statement {
-    return buildDeleteQuery(this.table, conditions, options);
+    return buildDeleteQuery(this.table, conditions, this.builderOpts(options));
   }
 
   // ---------------------------------------------------------------------
@@ -225,23 +299,30 @@ export class Model<T extends Row = Row> {
     logger: Logger = noopLogger,
     redactParams?: (params: unknown[]) => unknown[]
   ): Promise<void> {
-    if (!Array.isArray(statements) || statements.length === 0) {
-      throw new CassqlValidationError("batchExecute requires a non-empty array of statements");
-    }
-    const queries = statements.map((s) => ({ query: s.query, params: coerceBindParams(s.params) }));
+    const queries = assertBatchStatements(statements);
+    const o = ownProps(options);
+    const type = assertBatchType(o.type);
+    const consistency = optConsistency(o.consistency);
+    const using = ownProps(o.using);
+    const timestamp =
+      using.timestamp === undefined ? undefined : coerceBindValue(assertTimestamp("using.timestamp", using.timestamp));
+    // Built up-front (validated above) so the catch block cannot itself throw.
+    const combinedQuery = buildBatchQuery(statements, options).query;
+    const prepared = statements.map((s, i) => ({ query: queries[i] as string, params: coerceBindParams(s.params) }));
     try {
       // COUNTER batches cannot be LOGGED, so the driver must be told `logged: false`
       // for both "unlogged" and "counter". `logged: false` disables cross-partition
       // atomicity for better throughput; LOGGED (the default) is atomic but slower.
-      await client.batch(queries, {
+      await client.batch(prepared, {
         prepare: true,
-        logged: options.type === undefined || options.type === "logged",
-        consistency: options.consistency,
+        logged: type === undefined || type === "logged",
+        consistency,
+        ...(timestamp === undefined ? {} : { timestamp: timestamp as cassandra.types.Long }),
       });
     } catch (error) {
-      const loggedStatements = statements.map((s) => ({ query: s.query, params: redactParamsForLogging(s.params, redactParams) }));
-      logger.error("cassql batch error", { statements: loggedStatements, error });
-      throw new CassqlExecutionError("Cassandra batch error", buildBatchQuery(statements, options).query, [], error);
+      const loggedStatements = statements.map((s, i) => ({ query: queries[i], params: redactParamsForLogging(s.params, redactParams) }));
+      logger.error("cassql batch error", { statements: loggedStatements, error: errorForLog(error, redactParams) });
+      throw new CassqlExecutionError("Cassandra batch error", combinedQuery, [], error);
     }
   }
 
@@ -270,40 +351,53 @@ export class Model<T extends Row = Row> {
     params: unknown[],
     options: ExecOptions = {}
   ): Promise<{ rows: Row[] | undefined; pageState?: string }> {
+    const o = ownProps(options);
+    const autoPage = optBool("autoPage", o.autoPage);
+    const fetchSize = optPositiveInt("fetchSize", o.fetchSize);
+    const maxRows = optPositiveInt("maxRows", o.maxRows, Number.MAX_SAFE_INTEGER);
+    const initialPageState = optPageState(o.pageState);
+    const driverOpts = {
+      prepare: true as const,
+      consistency: optConsistency(o.consistency),
+      isIdempotent: optBoolOrUndefined("isIdempotent", o.isIdempotent),
+      fetchSize,
+      readTimeout: optPositiveInt("readTimeout", o.readTimeout),
+    };
     try {
       const boundParams = coerceBindParams(params);
-      const driverOpts = {
-        prepare: true as const,
-        consistency: options.consistency,
-        isIdempotent: options.isIdempotent,
-        fetchSize: options.fetchSize,
-        readTimeout: options.readTimeout,
-      };
 
-      if (!options.autoPage) {
+      if (!autoPage) {
         const result = await this.client.execute(query, boundParams, {
           ...driverOpts,
-          pageState: options.pageState,
+          pageState: initialPageState,
         });
         return { rows: result?.rows as Row[] | undefined, pageState: result?.pageState };
       }
 
       const rows: Row[] = [];
-      let pageState: string | Buffer | undefined = options.pageState;
+      let pageState: string | Buffer | undefined = initialPageState;
       for (;;) {
         const result = await this.client.execute(query, boundParams, {
           ...driverOpts,
           pageState,
         });
         if (result?.rows?.length) rows.push(...(result.rows as Row[]));
+        if (maxRows !== undefined && rows.length > maxRows) {
+          throw new CassqlValidationError(`autoPage exceeded maxRows (${maxRows}); narrow the query or raise maxRows`);
+        }
         if (!result?.pageState) {
           return { rows };
         }
         pageState = result.pageState;
       }
     } catch (error) {
-      this.logger.error("cassql execute error", { query, params: redactParamsForLogging(params, this.redactParams), error });
-      throw new CassqlExecutionError(`Cassandra query failed: ${(error as Error).message}`, query, params, error);
+      if (error instanceof CassqlError) throw error;
+      this.logger.error("cassql execute error", {
+        query,
+        params: redactParamsForLogging(params, this.redactParams),
+        error: errorForLog(error, this.redactParams),
+      });
+      throw new CassqlExecutionError(failureMessage("Cassandra query failed", error, this.redactParams), query, params, error);
     }
   }
 }

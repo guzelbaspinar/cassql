@@ -3,7 +3,7 @@
 [![npm version](https://img.shields.io/npm/v/@guzelbaspinar/cassql.svg)](https://www.npmjs.com/package/@guzelbaspinar/cassql)
 [![license](https://img.shields.io/npm/l/@guzelbaspinar/cassql.svg)](https://github.com/guzelbaspinar/cassql/blob/main/LICENSE)
 
-A secure, ORM-style query library for Cassandra (CQL). You write queries with familiar
+A secure, ORM-style query library for Apache Cassandra and ScyllaDB (CQL). You write queries with familiar
 methods (`find`, `insert`, `update`, `delete`, `stream`) and Mongo-style object syntax;
 cassql translates them into safe, parameterized CQL.
 
@@ -26,21 +26,44 @@ npm install @guzelbaspinar/cassql cassandra-driver
 `cassandra-driver` is a **peer dependency**: you choose the version;
 cassql does not pin it to a specific release.
 
+### Compatibility
+
+| | Tested |
+|---|---|
+| **Apache Cassandra** | 4.1, 5.0 |
+| **ScyllaDB** | 2026.4 |
+| **cassandra-driver** | ^4.7 (tested with 4.9) |
+| **Node.js** | >= 24 (CI: 24, 26 — the supported LTS lines) |
+
+Every pull request runs the live security suite (`tests/security/live`) against a real
+Cassandra 4.1, Cassandra 5.0 and ScyllaDB 2026.4 server in CI, in addition to the unit tests.
+
+ScyllaDB notes:
+
+- Recent ScyllaDB versions create keyspaces with tablets, which reject `SimpleStrategy`; use
+  `NetworkTopologyStrategy` (e.g. `{'class': 'NetworkTopologyStrategy', 'datacenter1': 1}`).
+- ScyllaDB reserves a few extra keywords (`DEFAULT`, `CAST`, `ANN`); cassql rejects them as
+  identifiers on every server so the same code behaves identically on Cassandra and ScyllaDB.
+
 ## Quick start
 
 ### TypeScript / ESM
 
 ```ts
-import { CassandraClient, Model } from "@guzelbaspinar/cassql";
+import { CassandraClient, Model, op, upd, redactAllParams } from "@guzelbaspinar/cassql";
 
 const cassClient = new CassandraClient(
   { contactPoints: ["127.0.0.1"], localDataCenter: "datacenter1" },
   console // any object with info / warn / error methods
 );
 
-const Stock = new Model("market.stocks", cassClient.client, console);
+const Stock = new Model("market.stocks", cassClient.client, console, {
+  redactParams: redactAllParams, // never log bound values
+});
+// Models are strict by default: build operators with op.* / upd.* (see Security).
 
 const rows = await Stock.find({ symbol: "GARAN" }, ["symbol", "price"]);
+const pricey = await Stock.find({ symbol: "GARAN", price: op.gt(1000) }, ["price"]);
 ```
 
 ### CommonJS
@@ -76,15 +99,16 @@ The `example/` directory is not published to npm; it lives in the source repo fo
 
 The design priority is staying injection-resistant:
 
-1. **Values are never embedded in query text.** All `WHERE`, `SET`, `VALUES`, and
-   `USING TTL/TIMESTAMP` values use `?` bind markers and are sent to the driver with
-   `{ prepare: true }` as prepared statements.
+1. **Values are never embedded in query text.** All `WHERE`, `SET`, `VALUES`,
+   `USING TTL/TIMESTAMP` and `LIMIT` / `PER PARTITION LIMIT` values use `?` bind markers
+   and are sent to the driver with `{ prepare: true }` as prepared statements.
 2. **Identifiers (table, column, keyspace names) are strictly validated.** Before
    names appear in query text, they must match `/^[a-zA-Z_][a-zA-Z0-9_]*$/`, stay
    within 128 characters, and not be CQL reserved words (`assertValidIdentifier`).
    This closes an injection vector many ORM-style libraries skip: column names from
    user input (`attributes`, `orderBy.column`, `insert` / `update` field names, etc.)
-   never enter the query as raw text.
+   never enter the query as raw text. Non-reserved keywords such as `key`, `ttl`,
+   `timestamp` or `values` are valid column names.
    - **Quoted / mixed-case identifiers are intentionally unsupported.** Cassandra
      allows quoted identifiers in theory, but escaping them safely adds complexity
      and risk; cassql only permits plain (unquoted) identifiers.
@@ -92,11 +116,12 @@ The design priority is staying injection-resistant:
    `$foo`) throw instead of being ignored — avoiding silent “typo dropped the filter”
    bugs.
 4. **`ALLOW FILTERING` is off by default**; set `options.allowFiltering = true` only
-   when you mean it. This is not an injection control, but it blocks accidental
-   full-cluster scans that are costly and unpredictable.
+   when you mean it. Boolean options must be real booleans: `"false"` (a string from a
+   query string or JSON body) throws instead of enabling the option.
 5. **Escape hatches `raw()` and `Model.buildBatch` still carry parameters separately.**
    When you run raw CQL, pass values via `params`; avoiding user input in query
    strings remains the caller’s responsibility, as with any parameterized SQL/CQL API.
+   Batch statements must each be a single `INSERT` / `UPDATE` / `DELETE` without `;`.
 
 **Payloads like the following never reach the query as raw text — they throw
 `CassqlValidationError`:**
@@ -107,21 +132,102 @@ new Model("stocks; DROP TABLE users", client);            // ❌ throws CassqlVa
 await Stock.find({ "a OR 1=1; --": 1 });                  // ❌ throws CassqlValidationError
 ```
 
+### Operator injection and `strict` mode (on by default)
+
+When operators are enabled, a plain object in a condition or update value is read as an
+**operator object**. If request data reached such a position, a client could change the
+meaning of the query:
+
+```ts
+// app code: change password only if the old one matches
+await Users.update({ password: newPw }, { id }, { if: { password: req.body.oldPassword } });
+// attacker sends {"oldPassword": {"$ne": "x"}}  ->  ... IF password != ?   (check bypassed)
+
+await Messages.delete({ user_id, msg_id: req.body.msgId });
+// attacker sends {"msgId": {"$gte": 0}}  ->  DELETE ... AND msg_id >= ?  (every message deleted)
+```
+
+That is why **every Model and builder is `strict` by default** (since 2.0.0): plain operator
+objects (`{ $gt: 1 }`, `{ $in: [...] }`, ...), plain update operators (`{ $append: x }`, ...)
+and a plain `$token` value throw `CassqlValidationError`; plain values (and driver types such
+as `Uuid`, `Long`, `Date`) work as equality.
+
+**Use the trusted `op.*` / `upd.*` helpers for operators.** They build the same operator
+objects but mark them with a hidden, symbol-keyed property that JSON can never produce, so
+strict mode accepts them and keeps rejecting every look-alike that arrives in a request.
+User-controlled fields in the **same call** stay protected:
+
+```ts
+import { op, upd } from "@guzelbaspinar/cassql";
+
+const Products = new Model("shop.products", client, logger); // strict by default
+await Products.find({
+  category: req.body.category,          // {"$ne": ""} sent here throws
+  price: op.range({ gte: Number(req.query.min), lte: Number(req.query.max) }),
+});
+
+await Users.update(
+  { tags: upd.append("vip"), visits: upd.inc(1) },
+  { id: req.params.id },                // {"$in": [...]} sent here throws
+  { if: { version: op.lt(5) } }
+);
+```
+
+Values passed to a helper are always bound as `?` parameters (never interpreted), so
+`op.gte(req.query.min)` is safe. A copy (`{ ...op.gt(1) }`) is not trusted.
+
+As a last resort, `strict: false` (per call or on the Model) restores the 1.x behaviour of
+accepting plain operator objects. It applies to **every** value of that call, so never
+combine it with raw request values.
+
+### Using cassql safely with request data
+
+- **`attributes: []` means `SELECT *`.** Do not pass a client-supplied field list without an
+  allowlist; an empty array returns every column, sensitive ones included.
+- **`conditions: {}` means no `WHERE`.** `find`, `count` and `stream` read the whole table
+  (no `ALLOW FILTERING` needed). `update` / `delete` require at least one column condition.
+- **Mass assignment:** `insert(req.body)` / `update(req.body, ...)` let a client write any
+  column (e.g. `is_admin`). Pick fields with an allowlist.
+- **`$in` size:** the default cap is 2000 values (`DEFAULT_MAX_IN_LIST_SIZE`). A single large
+  `IN` on a partition key can time out a coordinator; when clients can influence it, set
+  `maxInListSize` (e.g. `100`) on the Model or per call.
+- **`autoPage`** loads the whole result into memory unless bounded by `limit` or
+  **`maxRows`** (exceeding `maxRows` rejects with `CassqlValidationError`).
+- **`USING TIMESTAMP`** must be a non-negative safe integer or `bigint` (microseconds).
+  `NaN`, `Infinity`, negatives and fractions are rejected (the driver would otherwise turn
+  them into `0` / `Long.MAX_VALUE`, i.e. lost or undeletable writes).
+- **`pageState` from clients:** it is validated (hex string or Buffer) and can never make a
+  query return rows outside its own `WHERE` (verified on Cassandra and ScyllaDB), but a
+  client can make paging start at a different position. Sign it (e.g. HMAC) if that matters.
+- **Exec options from clients:** `consistency` must be a `types.consistencies` value,
+  `readTimeout` / `fetchSize` / `maxRows` positive integers and `autoPage` / `isIdempotent`
+  booleans; anything else throws. Still, prefer not to pass request data as options at all.
+- **Batch statements** should only come from `buildInsert` / `buildUpdate` / `buildDelete`;
+  never take a statement's `query` from an external source.
+- **Logging:** pass `redactParams` (e.g. `redactAllParams`). With it set, logged errors are
+  reduced to `{ name, code }` and the driver message (which can quote a bound value) is left
+  out of `CassqlExecutionError.message`. `error.params` and `error.cause` always stay raw.
+
 ## Condition (WHERE) syntax
+
+> **Build operators with `op.*`.** Plain equality (`{ symbol: "GARAN" }`) and the `op.*`
+> helpers work in the default strict mode. The plain-object form (`{ price: { $gt: 100 } }`)
+> is only accepted with `strict: false`. See
+> [Security](#operator-injection-and-strict-mode-on-by-default).
 
 `find`, `count`, `stream`, `update`, and `delete` share the same condition shape:
 
-| Form | Example | Generated CQL |
-|---|---|---|
-| Equality | `{ symbol: 'GARAN' }` | `symbol = ?` |
-| `$eq` | `{ symbol: { $eq: 'GARAN' } }` | `symbol = ?` |
-| `$ne` | `{ symbol: { $ne: 'GARAN' } }` | `symbol != ?` |
-| `$gt` / `$lt` / `$gte` / `$lte` | `{ price: { $gt: 100 } }` | `price > ?` |
-| Multiple operators on one column | `{ price: { $gte: 100, $lte: 200 } }` | `price >= ? AND price <= ?` |
-| `$in` | `{ id: { $in: [1, 2, 3] } }` | `id IN (?, ?, ?)` |
-| `$contains` (collection) | `{ tags: { $contains: 'x' } }` | `tags CONTAINS ?` |
-| `$containsKey` (map) | `{ meta: { $containsKey: 'k' } }` | `meta CONTAINS KEY ?` |
-| `$token` (manual paging) | `{ $token: { columns: ['id'], op: '$gt', value: [42] } }` | `TOKEN(id) > TOKEN(?)` (hash order, not key order; pass the last-seen key to continue a scan) |
+| Form | Helper (strict-safe) | Plain object (`strict: false` only) | Generated CQL |
+|---|---|---|---|
+| Equality | `{ symbol: 'GARAN' }` | same | `symbol = ?` |
+| Equal | `{ symbol: op.eq('GARAN') }` | `{ symbol: { $eq: 'GARAN' } }` | `symbol = ?` |
+| Not equal | `{ symbol: op.ne('GARAN') }` | `{ symbol: { $ne: 'GARAN' } }` | `symbol != ?` |
+| Comparison | `op.gt(100)` / `op.gte` / `op.lt` / `op.lte` | `{ price: { $gt: 100 } }` | `price > ?` |
+| Range on one column | `{ price: op.range({ gte: 100, lte: 200 }) }` | `{ price: { $gte: 100, $lte: 200 } }` | `price >= ? AND price <= ?` |
+| IN | `{ id: op.in([1, 2, 3]) }` | `{ id: { $in: [1, 2, 3] } }` | `id IN (?, ?, ?)` |
+| CONTAINS (collection) | `{ tags: op.contains('x') }` | `{ tags: { $contains: 'x' } }` | `tags CONTAINS ?` |
+| CONTAINS KEY (map) | `{ meta: op.containsKey('k') }` | `{ meta: { $containsKey: 'k' } }` | `meta CONTAINS KEY ?` |
+| TOKEN (manual paging) | `{ $token: op.token(['id'], 'gt', [42]) }` | `{ $token: { columns: ['id'], op: '$gt', value: [42] } }` | `TOKEN(id) > TOKEN(?)` (hash order, not key order; pass the last-seen key to continue a scan) |
 
 Multiple column conditions are combined with `AND`. **`$or` is not supported** (not in CQL).
 
@@ -134,7 +240,7 @@ const all = await Stock.find({}, []); // all columns, no filter
 const bySymbol = await Stock.find({ symbol: "GARAN" }, ["symbol", "price"]);
 
 const byPrice = await Stock.find(
-  { symbol: "GARAN", price: { $gte: 1000, $lte: 2000 } },
+  { symbol: "GARAN", price: op.range({ gte: 1000, lte: 2000 }) },
   ["symbol", "price"],
   {
     orderBy: { column: "trade_date", order: "desc" },
@@ -167,7 +273,7 @@ const page1 = await Stock.findPage({}, [], { fetchSize: 50 });
 const page2 = await Stock.findPage({}, [], { fetchSize: 50, pageState: page1.pageState });
 ```
 
-To load every page automatically in one call, pass `autoPage: true` with `fetchSize` on `find` or `raw` (cassql follows `pageState` until done). `stream` uses the driver’s built-in paging and defaults `autoPage` to `true`.
+To load every page automatically in one call, pass `autoPage: true` with `fetchSize` on `find` or `raw` (cassql follows `pageState` until done). Add `maxRows` to cap how many rows may be buffered — the call rejects with `CassqlValidationError` once it is exceeded. `stream` uses the driver’s built-in paging and defaults `autoPage` to `true`.
 
 ### `count(conditions, options?)`
 
@@ -177,11 +283,14 @@ const total = await Stock.count({ symbol: "GARAN" });
 
 ### `stream(conditions, attributes, onRead, onEnd?, options?)`
 
-Process rows one at a time without buffering the full result set:
+Process rows one at a time without buffering the full result set. `onRead` is awaited
+before the next row is read (an async callback never runs concurrently). If `onRead`
+throws, the stream is destroyed — no further pages are fetched — and `stream` rejects with
+that same error:
 
 ```ts
 await Stock.stream(
-  { price: { $gt: 50 } },
+  { price: op.gt(50) },
   ["symbol", "price"],
   async (row) => console.log(row),
   () => console.log("done"),
@@ -212,17 +321,22 @@ await Stock.insert({ symbol: "GARAN" }, { using: { ttl: 3600, timestamp: Date.no
 ```ts
 await Stock.update({ price: 1200.0, quantity: 15 }, { symbol: "GARAN" });
 
-// Collection updates
-await Model2.update({ tags: { $append: "new-tag" } }, { id: 1 });     // list: append
-await Model2.update({ tags: { $prepend: "first" } }, { id: 1 });      // list: prepend
-await Model2.update({ tagSet: { $add: "x" } }, { id: 1 });            // set: add
-await Model2.update({ tagSet: { $remove: "x" } }, { id: 1 });         // set/list: remove
-await Model2.update({ attrs: { $mapSet: { key: "color", value: "red" } } }, { id: 1 }); // map[key] = value
-await Model2.update({ items: { $listSetIndex: { index: 0, value: "x" } } }, { id: 1 }); // list[0] = x
+// Collection updates (upd.* helpers are accepted in the default strict mode)
+await Model2.update({ tags: upd.append("new-tag") }, { id: 1 });        // list: append
+await Model2.update({ tags: upd.prepend("first") }, { id: 1 });         // list: prepend
+await Model2.update({ tagSet: upd.add("x") }, { id: 1 });               // set: add
+await Model2.update({ tagSet: upd.remove("x") }, { id: 1 });            // set/list: remove
+await Model2.update({ attrs: upd.mapSet("color", "red") }, { id: 1 });  // map[key] = value
+await Model2.update({ items: upd.listSetIndex(0, "x") }, { id: 1 });    // list[0] = x
+
+// Write an object literally even if it looks like an operator object
+await Model2.update({ meta: upd.raw({ $append: "literal" }) }, { id: 1 });
 
 // Counter column
-await Counters.update({ hits: { $inc: 1 } }, { id: 1 });   // +1
-await Counters.update({ hits: { $inc: -1 } }, { id: 1 });  // -1
+await Counters.update({ hits: upd.inc(1) }, { id: 1 });   // +1
+await Counters.update({ hits: upd.inc(-1) }, { id: 1 });  // -1
+
+// Plain-object form ({ tags: { $append: "x" } }) still works with { strict: false }
 
 // TTL / IF EXISTS / column-level IF (lightweight transaction)
 await Stock.update({ price: 100 }, { id: 1 }, { using: { ttl: 60 } });
@@ -234,7 +348,7 @@ const { applied } = await Stock.update({ price: 100 }, { id: 1 }, { if: { price:
 
 ```ts
 await Stock.delete({ symbol: "GARAN" });
-await Stock.delete({ id: { $in: [4, 5, 6] } });
+await Stock.delete({ id: op.in([4, 5, 6]) });
 
 // Delete specific columns or collection elements
 await Model2.delete({ id: 1 }, { columns: ["price", { column: "attrs", key: "color" }] });
@@ -285,8 +399,11 @@ const rows = await Stock.raw(
 > passwords, PII, or other sensitive fields from your application. If you log these errors
 > as-is, or forward them to an external error tracker (Sentry, Datadog, etc.), redact
 > sensitive fields first. `Model`'s constructor accepts an optional `redactParams` option
-> that is applied only to what gets logged via its `Logger` (the error object's own
-> `.params` is intentionally left unredacted so it stays useful for debugging):
+> that is applied only to what gets logged via its `Logger`. When it is set, the logged
+> driver error is reduced to `{ name, code }` and the driver's message — which can quote a
+> bound value, e.g. `Expected Number, obtained 'secret'` — is left out of the error's
+> `message`. The error object's own `.params` and `.cause` are intentionally left
+> unredacted so they stay useful for debugging:
 >
 > ```ts
 > const Stock = new Model("market.stocks", cassClient.client, console, {
