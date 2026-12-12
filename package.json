@@ -1,7 +1,7 @@
 {
   "name": "@guzelbaspinar/cassql",
-  "version": "1.0.0",
-  "description": "Secure, type-friendly, ORM-style Cassandra (CQL) query library for CJS, ESM, and TypeScript.",
+  "version": "2.0.0",
+  "description": "Secure, type-friendly, ORM-style Cassandra / ScyllaDB (CQL) query library for CJS, ESM, and TypeScript.",
   "keywords": [
     "cassandra",
     "cql",
@@ -45,7 +45,7 @@
     "LICENSE"
   ],
   "engines": {
-    "node": ">=18"
+    "node": ">=24"
   },
   "publishConfig": {
     "access": "public"
@@ -58,7 +58,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
-    "lint": "tsc --noEmit -p tsconfig.json",
+    "lint": "tsc --noEmit -p tsconfig.json && tsc -p tsconfig.test.json",
     "typecheck:cjs": "node --input-type=commonjs -e \"const m = require('./dist/index.cjs'); if (!m.Model || !m.CassandraClient) throw new Error('CJS export shape broken');\"",
     "typecheck:esm": "node --input-type=module -e \"import('./dist/index.js').then(m => { if (!m.Model || !m.CassandraClient) throw new Error('ESM export shape broken'); })\"",
     "verify": "npm run build && npm run typecheck:cjs && npm run typecheck:esm && npm run test:coverage",
@@ -68,13 +68,13 @@
     "cassandra-driver": "^4.7.0"
   },
   "devDependencies": {
-    "@types/node": "^20.14.0",
-    "@vitest/coverage-v8": "^2.1.9",
+    "@types/node": "^24.19.5",
+    "@vitest/coverage-v8": "^5.1.2",
     "cassandra-driver": "^4.7.2",
-    "rimraf": "^6.0.1",
-    "tsup": "^8.3.0",
+    "rimraf": "^6.1.4",
+    "tsup": "^9.0.0",
     "typescript": "^5.7.3",
-    "vitest": "^2.1.8"
+    "vitest": "^5.1.2"
   },
   "overrides": {
     "adm-zip": "0.6.1"

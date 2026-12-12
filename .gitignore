@@ -7,3 +7,7 @@ coverage/
 
 # Local notes (code review, npm support drafts) — not for the repo
 local-notes/
+
+# evidence written by the live security suite (tests/security/live)
+live-evidence*.json
+SECURITY_REVIEW.md

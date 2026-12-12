@@ -1,5 +1,6 @@
 import { column } from "./identifiers";
 import { CassqlValidationError } from "./errors";
+import { describeInput } from "./validate";
 
 export interface OrderByClause {
   column: string;
@@ -28,10 +29,10 @@ export function buildOrderByClause(orderBy?: OrderBy): string {
 
   for (const c of clauses) {
     if (!c || !c.column || !c.order) {
-      throw new CassqlValidationError(`orderBy entries must have both "column" and "order", got ${JSON.stringify(c)}`);
+      throw new CassqlValidationError(`orderBy entries must have both "column" and "order", got ${describeInput(c)}`);
     }
     if (c.order !== "asc" && c.order !== "desc") {
-      throw new CassqlValidationError(`orderBy.order must be "asc" or "desc", got "${c.order}"`);
+      throw new CassqlValidationError(`orderBy.order must be "asc" or "desc", got ${describeInput(c.order)}`);
     }
   }
 

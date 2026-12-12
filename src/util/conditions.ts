@@ -1,10 +1,29 @@
 import { column } from "./identifiers";
 import { CassqlUnsupportedError, CassqlValidationError } from "./errors";
+import { isPlainObject, optBoolDefault, optPositiveInt } from "./validate";
+import { isTrustedOperator } from "./op";
 
-// Practical upper bound for `$in` / `$token.value` array sizes. Cassandra itself
-// discourages very large IN lists; this also protects against pushing thousands of
-// elements onto `params` via a spread, which can otherwise overflow the JS call stack.
-const MAX_IN_LIST_SIZE = 2000;
+// Default upper bound for `$in` / `$token.value` array sizes. Cassandra itself discourages
+// large IN lists: a single 2000-key IN on a partition key can already time out a
+// coordinator, so applications exposing `$in` to clients should lower this via
+// `maxInListSize` (e.g. 100).
+export const DEFAULT_MAX_IN_LIST_SIZE = 2000;
+
+/** Options shared by every builder that accepts conditions. */
+export interface ConditionOptions {
+  /**
+   * Strict mode, **on by default**. Plain operator objects (`{ $gt: ... }`, `{ $in: [...] }`, ...),
+   * update operators and a plain `$token` value are rejected with `CassqlValidationError`, so an
+   * object coming from request JSON can never change `col = ?` into another predicate.
+   * Operators built with the `op.*` / `upd.*` helpers are trusted and always accepted.
+   * `strict: false` (per call or on the Model) restores the 1.x behaviour for plain objects.
+   */
+  strict?: boolean;
+  /** Maximum number of values accepted by `$in` / `$token.value`. Default: 2000. */
+  maxInListSize?: number;
+}
+
+const hasOwn = (o: object, k: string) => Object.prototype.hasOwnProperty.call(o, k);
 
 import type { types } from "cassandra-driver";
 
@@ -41,13 +60,21 @@ export type ConditionValue =
       $containsKey?: Primitive;
     };
 
-export type Conditions = Record<string, ConditionValue> & {
-  /** TOKEN(partition_key...) comparisons, used for manual paging over a full table scan. */
-  $token?: {
-    columns: string[];
-    op: "$gt" | "$gte" | "$lt" | "$lte" | "$eq";
-    value: Primitive[];
-  };
+/** TOKEN(partition_key...) comparison, used for manual paging over a full table scan. Build it with `op.token(...)`. */
+export interface TokenCondition {
+  columns: readonly string[];
+  op: "$gt" | "$gte" | "$lt" | "$lte" | "$eq";
+  value: readonly Primitive[];
+}
+
+/**
+ * Column conditions plus the optional `$token` key. (The index signature also admits
+ * `TokenCondition` so that `{ $token: op.token(...) }` type-checks; a token condition on any
+ * other key is rejected at runtime as an unknown operator.)
+ */
+export type Conditions = {
+  [column: string]: ConditionValue | TokenCondition | undefined;
+  $token?: TokenCondition;
 };
 
 // Object.create(null) has no prototype chain, so a lookup like
@@ -74,10 +101,7 @@ Object.assign(SIMPLE_OPERATORS, {
  * bound as plain values.
  */
 function isOperatorObject(v: unknown): boolean {
-  if (v === null || typeof v !== "object" || Array.isArray(v) || v instanceof Date || Buffer.isBuffer(v)) return false;
-  const proto = Object.getPrototypeOf(v);
-  if (proto !== Object.prototype && proto !== null) return false;
-  return true;
+  return isPlainObject(v);
 }
 
 /**
@@ -86,12 +110,17 @@ function isOperatorObject(v: unknown): boolean {
  * fragments are emitted. No user-controlled value is ever concatenated into the returned
  * strings — only validated column names and fixed operator keywords are.
  */
-export function buildConditionClauses(conditions: Conditions, params: unknown[]): string[] {
+export function buildConditionClauses(conditions: Conditions, params: unknown[], opts: ConditionOptions = {}): string[] {
   if (conditions === null || typeof conditions !== "object" || Array.isArray(conditions)) {
     throw new CassqlValidationError("Conditions must be a plain object");
   }
-  if ("$or" in conditions) {
+  if (hasOwn(conditions, "$or")) {
     throw new CassqlUnsupportedError("$or is not supported: Cassandra CQL has no OR operator across partitions/conditions");
+  }
+  const strict = optBoolDefault("strict", opts.strict, true);
+  const maxIn = optPositiveInt("maxInListSize", opts.maxInListSize) ?? DEFAULT_MAX_IN_LIST_SIZE;
+  if (strict && conditions.$token !== undefined && hasOwn(conditions, "$token") && !isTrustedOperator(conditions.$token)) {
+    throw new CassqlValidationError("$token is not allowed in strict mode; use { $token: op.token(columns, op, values) }");
   }
 
   const clauses: string[] = [];
@@ -101,6 +130,11 @@ export function buildConditionClauses(conditions: Conditions, params: unknown[])
     const col = column(field, "condition column");
 
     if (isOperatorObject(condition)) {
+      if (strict && !isTrustedOperator(condition)) {
+        throw new CassqlValidationError(
+          `Plain operator objects are not allowed in strict mode (column "${field}"); pass a plain value for equality or build the operator with op.* (e.g. op.gt(1))`
+        );
+      }
       const entries = Object.entries(condition as Record<string, unknown>);
       if (entries.length === 0) {
         throw new CassqlValidationError(`Condition object for "${field}" must have at least one operator`);
@@ -110,9 +144,9 @@ export function buildConditionClauses(conditions: Conditions, params: unknown[])
           if (!Array.isArray(value) || value.length === 0) {
             throw new CassqlValidationError(`$in operator on "${field}" requires a non-empty array of values`);
           }
-          if (value.length > MAX_IN_LIST_SIZE) {
+          if (value.length > maxIn) {
             throw new CassqlValidationError(
-              `$in operator on "${field}" exceeds the maximum of ${MAX_IN_LIST_SIZE} values (got ${value.length})`
+              `$in operator on "${field}" exceeds the maximum of ${maxIn} values (got ${value.length})`
             );
           }
           clauses.push(`${col} IN (${value.map(() => "?").join(", ")})`);
@@ -132,7 +166,7 @@ export function buildConditionClauses(conditions: Conditions, params: unknown[])
     }
   }
 
-  const token = conditions.$token;
+  const token = hasOwn(conditions, "$token") ? conditions.$token : undefined;
   if (token) {
     if (!Array.isArray(token.columns) || token.columns.length === 0) {
       throw new CassqlValidationError("$token.columns must be a non-empty array");
@@ -140,8 +174,8 @@ export function buildConditionClauses(conditions: Conditions, params: unknown[])
     if (!Array.isArray(token.value) || token.value.length !== token.columns.length) {
       throw new CassqlValidationError("$token.value must be an array matching $token.columns in length");
     }
-    if (token.value.length > MAX_IN_LIST_SIZE) {
-      throw new CassqlValidationError(`$token.value exceeds the maximum of ${MAX_IN_LIST_SIZE} values`);
+    if (token.value.length > maxIn) {
+      throw new CassqlValidationError(`$token.value exceeds the maximum of ${maxIn} values`);
     }
     const cql = SIMPLE_OPERATORS[token.op];
     if (!cql) {
@@ -155,7 +189,18 @@ export function buildConditionClauses(conditions: Conditions, params: unknown[])
   return clauses;
 }
 
-export function buildWhereClause(conditions: Conditions, params: unknown[]): string {
-  const clauses = buildConditionClauses(conditions, params);
+export function buildWhereClause(conditions: Conditions, params: unknown[], opts: ConditionOptions = {}): string {
+  const clauses = buildConditionClauses(conditions, params, opts);
   return clauses.length > 0 ? ` WHERE ${clauses.join(" AND ")}` : "";
+}
+
+/**
+ * UPDATE / DELETE must be restricted by at least one real column condition. Cassandra
+ * rejects a missing WHERE (and TOKEN() in DELETE) today; checking client-side means an
+ * empty filter object from request JSON can never become a mass mutation.
+ */
+export function assertHasColumnCondition(conditions: Conditions, statement: string): void {
+  if (!Object.keys(conditions).some((k) => k !== "$token")) {
+    throw new CassqlValidationError(`${statement} requires at least one column condition (a WHERE on the primary key)`);
+  }
 }

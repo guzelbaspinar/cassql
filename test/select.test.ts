@@ -16,29 +16,29 @@ describe("buildSelectQuery", () => {
   });
 
   it("handles comparison operators", () => {
-    const { query, params } = buildSelectQuery("stocks", { quantity: { $lt: 20 }, symbol: "GARAN" }, ["price", "quantity"]);
+    const { query, params } = buildSelectQuery("stocks", { quantity: { $lt: 20 }, symbol: "GARAN" }, ["price", "quantity"], { strict: false });
     expect(query).toBe("SELECT price, quantity FROM stocks WHERE quantity < ? AND symbol = ?");
     expect(params).toEqual([20, "GARAN"]);
   });
 
   it("handles multiple operators on the same column", () => {
-    const { query, params } = buildSelectQuery("stocks", { price: { $gte: 100, $lte: 200 } }, []);
+    const { query, params } = buildSelectQuery("stocks", { price: { $gte: 100, $lte: 200 } }, [], { strict: false });
     expect(query).toBe("SELECT * FROM stocks WHERE price >= ? AND price <= ?");
     expect(params).toEqual([100, 200]);
   });
 
   it("handles $in", () => {
-    const { query, params } = buildSelectQuery("stocks", { id: { $in: [1, 2, 3] } }, ["id"]);
+    const { query, params } = buildSelectQuery("stocks", { id: { $in: [1, 2, 3] } }, ["id"], { strict: false });
     expect(query).toBe("SELECT id FROM stocks WHERE id IN (?, ?, ?)");
     expect(params).toEqual([1, 2, 3]);
   });
 
   it("rejects empty $in arrays", () => {
-    expect(() => buildSelectQuery("stocks", { id: { $in: [] } }, [])).toThrow(CassqlValidationError);
+    expect(() => buildSelectQuery("stocks", { id: { $in: [] } }, [], { strict: false })).toThrow(CassqlValidationError);
   });
 
   it("handles $ne, $contains, $containsKey", () => {
-    const { query, params } = buildSelectQuery("stocks", { tags: { $contains: "tech" }, meta: { $containsKey: "region" }, symbol: { $ne: "X" } }, []);
+    const { query, params } = buildSelectQuery("stocks", { tags: { $contains: "tech" }, meta: { $containsKey: "region" }, symbol: { $ne: "X" } }, [], { strict: false });
     expect(query).toContain("tags CONTAINS ?");
     expect(query).toContain("meta CONTAINS KEY ?");
     expect(query).toContain("symbol != ?");
@@ -46,11 +46,11 @@ describe("buildSelectQuery", () => {
   });
 
   it("rejects unsupported operators", () => {
-    expect(() => buildSelectQuery("stocks", { price: { $regex: "x" } } as any, [])).toThrow(CassqlUnsupportedError);
+    expect(() => buildSelectQuery("stocks", { price: { $regex: "x" } } as any, [], { strict: false })).toThrow(CassqlUnsupportedError);
   });
 
   it("rejects $or", () => {
-    expect(() => buildSelectQuery("stocks", { $or: [{ a: 1 }] } as any, [])).toThrow(CassqlUnsupportedError);
+    expect(() => buildSelectQuery("stocks", { $or: [{ a: 1 }] } as any, [], { strict: false })).toThrow(CassqlUnsupportedError);
   });
 
   it("builds ORDER BY: single column", () => {
@@ -74,7 +74,7 @@ describe("buildSelectQuery", () => {
   });
 
   it("builds LIMIT, PER PARTITION LIMIT, DISTINCT and ALLOW FILTERING in correct CQL order", () => {
-    const { query } = buildSelectQuery("stocks", { symbol: "GARAN" }, [], {
+    const { query, params } = buildSelectQuery("stocks", { symbol: "GARAN" }, [], {
       distinct: true,
       orderBy: { column: "trade_date", order: "desc" },
       perPartitionLimit: 5,
@@ -82,8 +82,9 @@ describe("buildSelectQuery", () => {
       allowFiltering: true,
     });
     expect(query).toBe(
-      "SELECT DISTINCT * FROM stocks WHERE symbol = ? ORDER BY trade_date desc PER PARTITION LIMIT 5 LIMIT 100 ALLOW FILTERING"
+      "SELECT DISTINCT * FROM stocks WHERE symbol = ? ORDER BY trade_date desc PER PARTITION LIMIT ? LIMIT ? ALLOW FILTERING"
     );
+    expect(params).toEqual(["GARAN", 5, 100]);
   });
 
   it("rejects malicious column/attribute names instead of interpolating them", () => {
@@ -93,7 +94,7 @@ describe("buildSelectQuery", () => {
   });
 
   it("supports TOKEN() range paging", () => {
-    const { query, params } = buildSelectQuery("stocks", { $token: { columns: ["id"], op: "$gt", value: [42] } }, []);
+    const { query, params } = buildSelectQuery("stocks", { $token: { columns: ["id"], op: "$gt", value: [42] } }, [], { strict: false });
     expect(query).toBe("SELECT * FROM stocks WHERE TOKEN(id) > TOKEN(?)");
     expect(params).toEqual([42]);
   });
@@ -129,6 +130,6 @@ describe("driver value types in conditions", () => {
   });
 
   it("still rejects unknown operators on plain objects", () => {
-    expect(() => buildSelectQuery("stocks", { a: { date: 1 } as any }, [])).toThrow(CassqlUnsupportedError);
+    expect(() => buildSelectQuery("stocks", { a: { date: 1 } as any }, [], { strict: false })).toThrow(CassqlUnsupportedError);
   });
 });

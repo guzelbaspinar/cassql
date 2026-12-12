@@ -1,7 +1,15 @@
 import { assertValidTableRef, column } from "../util/identifiers";
-import { buildWhereClause, buildConditionClauses, Conditions } from "../util/conditions";
+import {
+  assertHasColumnCondition,
+  buildWhereClause,
+  buildConditionClauses,
+  ConditionOptions,
+  Conditions,
+} from "../util/conditions";
 import { buildUsingClause, UsingOptions } from "../util/using";
 import { CassqlUnsupportedError, CassqlValidationError } from "../util/errors";
+import { isPlainObject, optBool, optBoolDefault, ownProps } from "../util/validate";
+import { isTrustedOperator } from "../util/op";
 import { BuiltQuery } from "./select";
 
 /**
@@ -14,6 +22,11 @@ import { BuiltQuery } from "./select";
  *  - $inc: increment a counter (or numeric column) by N (N may be negative) -> col = col + ?
  *  - $mapSet: set a single key of a map column               -> col[?] = ?
  *  - $listSetIndex: set a single index of a list column       -> col[?] = ?
+ *  - $raw: write the operand as a literal value even if it looks like an operator object -> col = ?
+ *
+ * Strict mode (the default) rejects every plain `$`-prefixed operator object, so a value taken
+ * from request JSON can only ever be written literally. Build operators with `upd.*`
+ * (`upd.append(x)`, `upd.inc(1)`, ...), which strict mode trusts, or pass `strict: false`.
  */
 export type UpdateValue =
   | unknown
@@ -27,7 +40,7 @@ export type UpdateValue =
 
 export type UpdateFields = Record<string, UpdateValue>;
 
-export interface UpdateOptions {
+export interface UpdateOptions extends ConditionOptions {
   using?: UsingOptions;
   /** `IF EXISTS` — a Lightweight Transaction guarding against updating a non-existent row. */
   ifExists?: boolean;
@@ -46,8 +59,14 @@ function wrapScalar(v: unknown): unknown {
   return [v];
 }
 
-function buildSetClause(field: string, value: UpdateValue, params: unknown[]): string {
+function buildSetClause(field: string, value: UpdateValue, params: unknown[], strict: boolean): string {
   const col = column(field, "update column");
+
+  if (strict && isPlainMutationObject(value) && !isTrustedOperator(value) && Object.keys(value).some((k) => k.startsWith("$"))) {
+    throw new CassqlValidationError(
+      `Plain update operators are not allowed in strict mode (column "${field}"); pass a plain value or build the operator with upd.* (e.g. upd.append(x))`
+    );
+  }
 
   if (!isPlainMutationObject(value)) {
     params.push(value);
@@ -89,12 +108,18 @@ function buildSetClause(field: string, value: UpdateValue, params: unknown[]): s
       return `${col} = ${col} + ?`;
     }
     case "$mapSet": {
-      const { key, value: v } = opValue as { key: unknown; value: unknown };
+      if (!isPlainObject(opValue) || opValue.key === undefined || !Object.prototype.hasOwnProperty.call(opValue, "value")) {
+        throw new CassqlValidationError(`$mapSet on "${field}" requires an object of the form { key, value }`);
+      }
+      const { key, value: v } = opValue;
       params.push(key, v);
       return `${col}[?] = ?`;
     }
     case "$listSetIndex": {
-      const { index, value: v } = opValue as { index: unknown; value: unknown };
+      if (!isPlainObject(opValue)) {
+        throw new CassqlValidationError(`$listSetIndex on "${field}" requires an object of the form { index, value }`);
+      }
+      const { index, value: v } = opValue;
       if (typeof index !== "number" || !Number.isInteger(index) || index < 0) {
         throw new CassqlValidationError(`$listSetIndex on "${field}" requires a non-negative integer index`);
       }
@@ -133,23 +158,28 @@ export function buildUpdateQuery(
   if (Object.keys(updateFields).length === 0) {
     throw new CassqlValidationError("updateFields must not be empty");
   }
-  if (options.ifExists && options.if) {
+  const o = ownProps(options);
+  const ifExists = optBool("ifExists", o.ifExists);
+  const strict = optBoolDefault("strict", o.strict, true);
+  const condOpts: ConditionOptions = { strict, maxInListSize: o.maxInListSize };
+  if (ifExists && o.if) {
     throw new CassqlUnsupportedError("Use either options.ifExists or options.if, not both");
   }
 
   const params: unknown[] = [];
-  const using = buildUsingClause(options.using, params);
+  const using = buildUsingClause(o.using, params);
 
-  const setClauses = Object.entries(updateFields).map(([field, value]) => buildSetClause(field, value, params));
+  const setClauses = Object.entries(updateFields).map(([field, value]) => buildSetClause(field, value, params, strict));
 
-  const where = buildWhereClause(conditions, params);
+  const where = buildWhereClause(conditions, params, condOpts);
+  assertHasColumnCondition(conditions, "UPDATE");
 
   let ifClause = "";
-  if (options.ifExists) {
+  if (ifExists) {
     ifClause = " IF EXISTS";
-  } else if (options.if) {
+  } else if (o.if) {
     const ifParams: unknown[] = [];
-    const clauses = buildConditionClauses(options.if, ifParams);
+    const clauses = buildConditionClauses(o.if, ifParams, condOpts);
     if (clauses.length > 0) {
       ifClause = ` IF ${clauses.join(" AND ")}`;
       params.push(...ifParams);

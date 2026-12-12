@@ -12,24 +12,25 @@ describe("buildConditionClauses", () => {
   });
 
   it("rejects empty operator objects", () => {
-    expect(() => buildConditionClauses({ x: {} }, [])).toThrow(CassqlValidationError);
+    expect(() => buildConditionClauses({ x: {} }, [], { strict: false })).toThrow(CassqlValidationError);
   });
 
   it("validates $token shape and operators", () => {
     expect(() =>
-      buildConditionClauses({ $token: { columns: [], op: "$gt", value: [1] } }, [])
+      buildConditionClauses({ $token: { columns: [], op: "$gt", value: [1] } }, [], { strict: false })
     ).toThrow(CassqlValidationError);
     expect(() =>
-      buildConditionClauses({ $token: { columns: ["id"], op: "$gt", value: [1, 2] } }, [])
+      buildConditionClauses({ $token: { columns: ["id"], op: "$gt", value: [1, 2] } }, [], { strict: false })
     ).toThrow(CassqlValidationError);
     expect(() =>
-      buildConditionClauses({ $token: { columns: ["id"], op: "$nope" as any, value: [1] } }, [])
+      buildConditionClauses({ $token: { columns: ["id"], op: "$nope" as any, value: [1] } }, [], { strict: false })
     ).toThrow(CassqlUnsupportedError);
 
     const params: unknown[] = [];
     const clauses = buildConditionClauses(
       { $token: { columns: ["id", "day"], op: "$lte", value: [1, 2] } },
-      params
+      params,
+      { strict: false }
     );
     expect(clauses[0]).toBe("TOKEN(id, day) <= TOKEN(?, ?)");
     expect(params).toEqual([1, 2]);
@@ -40,22 +41,22 @@ describe("buildConditionClauses", () => {
   });
 
   it("rejects Object.prototype member names used as fake operators instead of silently matching them", () => {
-    expect(() => buildConditionClauses({ symbol: { toString: "whatever" } as any }, [])).toThrow(CassqlUnsupportedError);
-    expect(() => buildConditionClauses({ symbol: { constructor: 1 } as any }, [])).toThrow(CassqlUnsupportedError);
-    expect(() => buildConditionClauses({ symbol: { hasOwnProperty: 1 } as any }, [])).toThrow(CassqlUnsupportedError);
+    expect(() => buildConditionClauses({ symbol: { toString: "whatever" } as any }, [], { strict: false })).toThrow(CassqlUnsupportedError);
+    expect(() => buildConditionClauses({ symbol: { constructor: 1 } as any }, [], { strict: false })).toThrow(CassqlUnsupportedError);
+    expect(() => buildConditionClauses({ symbol: { hasOwnProperty: 1 } as any }, [], { strict: false })).toThrow(CassqlUnsupportedError);
     // Sanity check: genuinely unknown operators still throw the same way.
-    expect(() => buildConditionClauses({ symbol: { $foo: 1 } as any }, [])).toThrow(CassqlUnsupportedError);
+    expect(() => buildConditionClauses({ symbol: { $foo: 1 } as any }, [], { strict: false })).toThrow(CassqlUnsupportedError);
   });
 
   it("rejects an $in list beyond the maximum size instead of overflowing the call stack", () => {
     const bigArray = new Array(2001).fill(1);
-    expect(() => buildConditionClauses({ id: { $in: bigArray } }, [])).toThrow(CassqlValidationError);
+    expect(() => buildConditionClauses({ id: { $in: bigArray } }, [], { strict: false })).toThrow(CassqlValidationError);
   });
 
   it("accepts a large $in list within the maximum size using a loop instead of spread", () => {
     const params: unknown[] = [];
     const array = new Array(2000).fill(1);
-    const clauses = buildConditionClauses({ id: { $in: array } }, params);
+    const clauses = buildConditionClauses({ id: { $in: array } }, params, { strict: false });
     expect(clauses[0]).toBe(`id IN (${array.map(() => "?").join(", ")})`);
     expect(params).toHaveLength(2000);
   });
@@ -63,7 +64,7 @@ describe("buildConditionClauses", () => {
   it("rejects a $token.value / $token.columns length mismatch", () => {
     const bigArray = new Array(2001).fill(1);
     expect(() =>
-      buildConditionClauses({ $token: { columns: ["id"], op: "$eq", value: bigArray as any } }, [])
+      buildConditionClauses({ $token: { columns: ["id"], op: "$eq", value: bigArray as any } }, [], { strict: false })
     ).toThrow(CassqlValidationError);
   });
 
@@ -71,7 +72,7 @@ describe("buildConditionClauses", () => {
     const size = 2001;
     const columns = Array.from({ length: size }, (_, i) => `c${i}`);
     const value = new Array(size).fill(1);
-    expect(() => buildConditionClauses({ $token: { columns, op: "$eq", value: value as any } }, [])).toThrow(
+    expect(() => buildConditionClauses({ $token: { columns, op: "$eq", value: value as any } }, [], { strict: false })).toThrow(
       CassqlValidationError
     );
   });

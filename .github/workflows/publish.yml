@@ -11,6 +11,9 @@ on:
 
 jobs:
   publish:
+    # A manual (workflow_dispatch) run may only publish from main or a release tag,
+    # never from an arbitrary branch that skipped PR review / CI.
+    if: github.event_name == 'release' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -22,14 +25,14 @@ jobs:
       group: npm-publish
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       # Do not pass registry-url to setup-node: it writes _authToken=${NODE_AUTH_TOKEN},
       # which prevents npm from using the Trusted Publisher OIDC exchange (E401/E404).
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: "22.14.0"
+          node-version: "24.24.0"
           cache: "npm"
 
       - name: Prepare npm for Trusted Publishing
@@ -67,34 +70,23 @@ jobs:
             echo "Version ${PKG_VERSION} is already public on npm; skipping publish."
           else
             echo "already_published=false" >> "$GITHUB_OUTPUT"
-            echo "Version ${PKG_VERSION} is not public yet; will try stage publish, then direct publish if needed."
+            echo "Version ${PKG_VERSION} is not public yet; will stage publish (approval required on npmjs.com)."
           fi
 
-      # Prefer npm stage publish (fetch-kit). cassql often gets 403 on stage; fallback needs Trusted Publisher "Allow npm publish".
-      - name: Publish to npm (stage first, direct OIDC fallback)
-        id: publish
+      # Staged publishing ONLY: the version is uploaded to npm but stays unpublished until a
+      # maintainer approves it on npmjs.com (or `npm stage approve`, 2FA). There is deliberately
+      # no fallback to `npm publish`: if staging fails, the job fails and nothing goes live.
+      # npm only allows `stage publish` over OIDC when the Trusted Publisher has
+      # "Allow npm publish" turned OFF (otherwise it answers 403) — see RELEASING.md.
+      - name: Stage publish to npm (OIDC, tokenless — approval required on npmjs.com)
+        if: steps.npm_version.outputs.already_published != 'true'
+        run: npm stage publish --access public
+
+      - name: Approval reminder
         if: steps.npm_version.outputs.already_published != 'true'
         run: |
-          set -e
-          if npm stage publish --access public; then
-            echo "method=stage" >> "$GITHUB_OUTPUT"
-          else
-            echo "npm stage publish failed; falling back to npm publish --provenance --access public"
-            npm publish --provenance --access public
-            echo "method=direct" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Staged release reminder
-        if: steps.npm_version.outputs.already_published != 'true' && steps.publish.outputs.method == 'stage'
-        run: |
           PKG_VERSION="${{ steps.npm_version.outputs.version }}"
           PKG_NAME="${{ steps.npm_version.outputs.name }}"
-          echo "Staged ${PKG_NAME}@${PKG_VERSION}. Approve on https://www.npmjs.com/package/${PKG_NAME} or run locally: npm stage approve (2FA)."
+          echo "Staged ${PKG_NAME}@${PKG_VERSION}. It is NOT public until approved:"
+          echo "  https://www.npmjs.com/package/${PKG_NAME}  (or locally: npm stage approve, 2FA)"
           npm stage list 2>/dev/null || true
-
-      - name: Published to npm (direct OIDC)
-        if: steps.npm_version.outputs.already_published != 'true' && steps.publish.outputs.method == 'direct'
-        run: |
-          PKG_VERSION="${{ steps.npm_version.outputs.version }}"
-          PKG_NAME="${{ steps.npm_version.outputs.name }}"
-          echo "Published ${PKG_NAME}@${PKG_VERSION} to https://www.npmjs.com/package/${PKG_NAME}"

@@ -13,12 +13,13 @@ jobs:
     timeout-minutes: 15
     strategy:
       matrix:
-        node-version: [20.x, 22.x]
+        # engines.node is ">=24": test the supported LTS lines (24 = maintenance LTS, 26 = active LTS).
+        node-version: [24.x, 26.x]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Set up Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: ${{ matrix.node-version }}
           cache: "npm"
@@ -45,12 +46,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Set up Node.js
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
-          node-version: 22.x
+          node-version: 24.x
           cache: "npm"
 
       - name: Install dependencies
@@ -71,8 +72,70 @@ jobs:
 
       - name: Upload coverage artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-report
           path: coverage-output.txt
+          retention-days: 14
+
+  # Live verification against real databases (tests/security/live). Each matrix entry starts
+  # one server, waits until CQL is reachable, then runs the live suite (keyspace `security`).
+  live:
+    name: live (${{ matrix.db.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        db:
+          - name: cassandra-4.1
+            image: cassandra:4.1
+            args: ""
+            env: "-e MAX_HEAP_SIZE=1G -e HEAP_NEWSIZE=200M"
+          - name: cassandra-5.0
+            image: cassandra:5.0
+            args: ""
+            env: "-e MAX_HEAP_SIZE=1G -e HEAP_NEWSIZE=200M"
+          - name: scylladb-2026.4
+            image: scylladb/scylla:2026.4
+            args: "--smp 1 --memory 1G --overprovisioned 1 --developer-mode 1"
+            env: ""
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Start ${{ matrix.db.name }}
+        run: docker run -d --name db -p 9042:9042 ${{ matrix.db.env }} ${{ matrix.db.image }} ${{ matrix.db.args }}
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24.x
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Wait for CQL
+        run: |
+          for i in $(seq 1 60); do
+            if docker exec db cqlsh -e "SELECT release_version FROM system.local" >/dev/null 2>&1; then
+              echo "CQL ready after $((i * 5))s"; exit 0
+            fi
+            sleep 5
+          done
+          docker logs db | tail -50
+          exit 1
+
+      - name: Run live security suite
+        run: npx vitest run -c tests/security/live/vitest.config.ts
+        env:
+          CASSQL_LIVE: 127.0.0.1:9042
+          CASSQL_LIVE_OUT: live-evidence.json
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: live-evidence-${{ matrix.db.name }}
+          path: live-evidence.json
           retention-days: 14

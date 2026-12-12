@@ -1,9 +1,10 @@
 import { CassqlValidationError } from "./errors";
+import { assertTimestamp, ownProps } from "./validate";
 
 export interface UsingOptions {
   /** Time-to-live in seconds for the written data. */
   ttl?: number;
-  /** Explicit write timestamp in microseconds since epoch. */
+  /** Explicit write timestamp in microseconds since epoch (non-negative safe integer or bigint). */
   timestamp?: number | bigint;
 }
 
@@ -12,8 +13,9 @@ export interface UsingOptions {
  * parameters, never interpolated as literals, even though CQL would technically
  * accept literal integers here.
  */
-export function buildUsingClause(using: UsingOptions | undefined, params: unknown[]): string {
-  if (!using) return "";
+export function buildUsingClause(usingOpts: UsingOptions | undefined, params: unknown[]): string {
+  if (usingOpts === undefined) return "";
+  const using = ownProps(usingOpts);
   const parts: string[] = [];
 
   if (using.ttl !== undefined) {
@@ -25,11 +27,8 @@ export function buildUsingClause(using: UsingOptions | undefined, params: unknow
   }
 
   if (using.timestamp !== undefined) {
-    if (typeof using.timestamp !== "number" && typeof using.timestamp !== "bigint") {
-      throw new CassqlValidationError("using.timestamp must be a number or bigint (microseconds since epoch)");
-    }
     parts.push("TIMESTAMP ?");
-    params.push(using.timestamp);
+    params.push(assertTimestamp("using.timestamp", using.timestamp));
   }
 
   return parts.length > 0 ? ` USING ${parts.join(" AND ")}` : "";

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { EventEmitter } from "node:events";
+import { Readable } from "node:stream";
 import { Model } from "../src/model";
 import { CassqlExecutionError, CassqlNotAppliedError, CassqlValidationError } from "../src/util/errors";
 
@@ -51,7 +51,8 @@ describe("Model", () => {
     client.execute.mockResolvedValue({ rows: [{ id: 1 }] });
     const row = await model.findOne({ id: 1 });
     expect(row).toEqual({ id: 1 });
-    expect(client.execute.mock.calls[0][0]).toContain("LIMIT 1");
+    expect(client.execute.mock.calls[0][0]).toBe("SELECT * FROM market.stocks WHERE id = ? LIMIT ?");
+    expect(client.execute.mock.calls[0][1]).toEqual([1, 1]);
 
     client.execute.mockResolvedValue({ rows: [] });
     expect(await model.findOne({ id: 999 })).toBeNull();
@@ -201,85 +202,45 @@ describe("Model", () => {
   });
 
   it("stream() rejects when onEnd fails", async () => {
-    const fakeStream = new EventEmitter() as any;
-    fakeStream.read = vi.fn().mockReturnValue(null);
-    client.stream.mockReturnValue(fakeStream);
-
+    client.stream.mockReturnValue(Readable.from([]));
     const promise = model.stream({}, [], () => {}, () => Promise.reject(new Error("end fail")));
-    fakeStream.emit("end");
     await expect(promise).rejects.toThrow("end fail");
   });
 
   it("stream() pipes rows through onRead and resolves onEnd", async () => {
-    const fakeStream = new EventEmitter() as any;
-    fakeStream.read = vi.fn();
-    client.stream.mockReturnValue(fakeStream);
-
+    client.stream.mockReturnValue(Readable.from([{ symbol: "GARAN" }]));
     const rows: unknown[] = [];
-    const onRead = (row: unknown) => {
+    const onEnd = vi.fn();
+    await model.stream({ symbol: "GARAN" }, [], (row) => {
       rows.push(row);
-    };
-
-    const promise = model.stream({ symbol: "GARAN" }, [], onRead, () => {});
-
-    // Simulate one readable batch then end.
-    let reads = 0;
-    fakeStream.read.mockImplementation(() => {
-      reads += 1;
-      return reads === 1 ? { symbol: "GARAN" } : null;
-    });
-    fakeStream.emit("readable");
-    fakeStream.emit("end");
-
-    await promise;
+    }, onEnd);
     expect(rows).toEqual([{ symbol: "GARAN" }]);
+    expect(onEnd).toHaveBeenCalledOnce();
+    expect(client.stream).toHaveBeenCalledWith(
+      "SELECT * FROM market.stocks WHERE symbol = ?",
+      ["GARAN"],
+      expect.objectContaining({ prepare: true, autoPage: true })
+    );
   });
 
-  it("stream() waits for async onRead before onEnd resolves", async () => {
-    const fakeStream = new EventEmitter() as any;
-    let reads = 0;
-    fakeStream.read = vi.fn().mockImplementation(() => {
-      reads += 1;
-      return reads <= 2 ? { id: reads } : null;
-    });
-    client.stream.mockReturnValue(fakeStream);
-
-    let completedReads = 0;
-    let nAtEnd = -1;
-    const promise = model.stream(
+  it("stream() awaits each async onRead before reading the next row and before onEnd", async () => {
+    client.stream.mockReturnValue(Readable.from([{ id: 1 }, { id: 2 }]));
+    const order: string[] = [];
+    await model.stream(
       {},
       [],
-      async () => {
-        await new Promise((r) => setTimeout(r, 20));
-        completedReads += 1;
+      async (row) => {
+        order.push(`start ${row.id}`);
+        await new Promise((r) => setTimeout(r, 10));
+        order.push(`end ${row.id}`);
       },
       () => {
-        nAtEnd = completedReads;
+        order.push("onEnd");
       },
       { autoPage: false }
     );
-    fakeStream.emit("readable");
-    fakeStream.emit("end");
-    await promise;
-    expect(nAtEnd).toBe(2);
-    expect(completedReads).toBe(2);
-  });
-
-  it("stream() reads multiple rows in one readable event", async () => {
-    const fakeStream = new EventEmitter() as any;
-    let reads = 0;
-    fakeStream.read = vi.fn().mockImplementation(() => {
-      reads += 1;
-      return reads <= 2 ? { id: reads } : null;
-    });
-    client.stream.mockReturnValue(fakeStream);
-
-    const rows: unknown[] = [];
-    const promise = model.stream({}, [], (row) => rows.push(row), () => {}, { autoPage: false });
-    fakeStream.emit("readable");
-    fakeStream.emit("end");
-    await promise;
-    expect(rows).toEqual([{ id: 1 }, { id: 2 }]);
+    expect(order).toEqual(["start 1", "end 1", "start 2", "end 2", "onEnd"]);
+    expect(client.stream.mock.calls[0][2]).toMatchObject({ autoPage: false });
   });
 
   it("stream() rejects when onRead is not a function", async () => {
@@ -299,31 +260,37 @@ describe("Model", () => {
     return expect(result).rejects.toBeInstanceOf(CassqlValidationError);
   });
 
-  it("stream() rejects on driver error and logs", async () => {
-    const fakeStream = new EventEmitter() as any;
-    fakeStream.read = vi.fn();
+  it("stream() rejects with CassqlExecutionError on driver error and logs once", async () => {
+    const fakeStream = new Readable({ objectMode: true, read() {} });
     client.stream.mockReturnValue(fakeStream);
     const errorSpy = vi.fn();
     const loggedModel = new Model("market.stocks", client as any, { info: vi.fn(), warn: vi.fn(), error: errorSpy });
 
     const promise = loggedModel.stream({}, [], () => {}, () => {});
-    fakeStream.emit("error", new Error("stream fail"));
+    await Promise.resolve();
+    fakeStream.destroy(new Error("stream fail"));
     await expect(promise).rejects.toBeInstanceOf(CassqlExecutionError);
-    expect(errorSpy).toHaveBeenCalled();
+    expect(errorSpy).toHaveBeenCalledOnce();
   });
 
-  it("stream() propagates onRead rejection as stream error", async () => {
-    const fakeStream = new EventEmitter() as any;
-    let reads = 0;
-    fakeStream.read = vi.fn().mockImplementation(() => {
-      reads += 1;
-      return reads === 1 ? { id: 1 } : null;
-    });
+  it("stream() rejects with the onRead error itself, destroys the stream and does not log it", async () => {
+    const fakeStream = Readable.from([{ id: 1 }, { id: 2 }]);
     client.stream.mockReturnValue(fakeStream);
+    const errorSpy = vi.fn();
+    const loggedModel = new Model("market.stocks", client as any, { info: vi.fn(), warn: vi.fn(), error: errorSpy });
+    const readErr = new Error("read fail");
 
-    const promise = model.stream({}, [], () => Promise.reject(new Error("read fail")), () => {});
-    fakeStream.emit("readable");
-    await expect(promise).rejects.toBeInstanceOf(CassqlExecutionError);
+    await expect(loggedModel.stream({}, [], () => Promise.reject(readErr))).rejects.toBe(readErr);
+    expect(fakeStream.destroyed).toBe(true);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("stream() validates autoPage / fetchSize types", async () => {
+    await expect(model.stream({}, [], () => {}, undefined, { autoPage: "yes" as any })).rejects.toBeInstanceOf(
+      CassqlValidationError
+    );
+    await expect(model.stream({}, [], () => {}, undefined, { fetchSize: 0 })).rejects.toBeInstanceOf(CassqlValidationError);
+    expect(client.stream).not.toHaveBeenCalled();
   });
 
   it("Model.batchExecute() sends combined statements through client.batch", async () => {
@@ -401,12 +368,7 @@ describe("Model", () => {
   });
 
   it("stream() uses default onEnd when omitted", async () => {
-    const fakeStream = new EventEmitter() as any;
-    fakeStream.read = vi.fn().mockReturnValue(null);
-    client.stream.mockReturnValue(fakeStream);
-
-    const promise = model.stream({}, [], () => {});
-    fakeStream.emit("end");
-    await promise;
+    client.stream.mockReturnValue(Readable.from([]));
+    await model.stream({}, [], () => {});
   });
 });

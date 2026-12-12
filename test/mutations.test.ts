@@ -38,41 +38,41 @@ describe("buildInsertQuery", () => {
 
 describe("buildUpdateQuery", () => {
   it("builds a basic update", () => {
-    const { query, params } = buildUpdateQuery("stocks", { price: 100, quantity: 30 }, { symbol: "GARAN", quantity: { $lt: 20 } });
+    const { query, params } = buildUpdateQuery("stocks", { price: 100, quantity: 30 }, { symbol: "GARAN", quantity: { $lt: 20 } }, { strict: false });
     expect(query).toBe("UPDATE stocks SET price = ?, quantity = ? WHERE symbol = ? AND quantity < ?");
     expect(params).toEqual([100, 30, "GARAN", 20]);
   });
 
   it("supports collection append/prepend/add/remove", () => {
-    const append = buildUpdateQuery("t", { tags: { $append: "x" } }, { id: 1 });
+    const append = buildUpdateQuery("t", { tags: { $append: "x" } }, { id: 1 }, { strict: false });
     expect(append.query).toBe("UPDATE t SET tags = tags + ? WHERE id = ?");
     expect(append.params).toEqual([["x"], 1]);
 
-    const prepend = buildUpdateQuery("t", { tags: { $prepend: "x" } }, { id: 1 });
+    const prepend = buildUpdateQuery("t", { tags: { $prepend: "x" } }, { id: 1 }, { strict: false });
     expect(prepend.query).toBe("UPDATE t SET tags = ? + tags WHERE id = ?");
 
-    const add = buildUpdateQuery("t", { tagset: { $add: "x" } }, { id: 1 });
+    const add = buildUpdateQuery("t", { tagset: { $add: "x" } }, { id: 1 }, { strict: false });
     expect(add.query).toBe("UPDATE t SET tagset = tagset + ? WHERE id = ?");
 
-    const remove = buildUpdateQuery("t", { tagset: { $remove: "x" } }, { id: 1 });
+    const remove = buildUpdateQuery("t", { tagset: { $remove: "x" } }, { id: 1 }, { strict: false });
     expect(remove.query).toBe("UPDATE t SET tagset = tagset - ? WHERE id = ?");
   });
 
   it("supports counter increment via $inc (including negative for decrement)", () => {
-    const inc = buildUpdateQuery("counters", { hits: { $inc: 5 } }, { id: 1 });
+    const inc = buildUpdateQuery("counters", { hits: { $inc: 5 } }, { id: 1 }, { strict: false });
     expect(inc.query).toBe("UPDATE counters SET hits = hits + ? WHERE id = ?");
     expect(inc.params).toEqual([5, 1]);
 
-    const dec = buildUpdateQuery("counters", { hits: { $inc: -5 } }, { id: 1 });
+    const dec = buildUpdateQuery("counters", { hits: { $inc: -5 } }, { id: 1 }, { strict: false });
     expect(dec.params).toEqual([-5, 1]);
   });
 
   it("supports map key set and list index set", () => {
-    const mapSet = buildUpdateQuery("t", { attrs: { $mapSet: { key: "color", value: "red" } } }, { id: 1 });
+    const mapSet = buildUpdateQuery("t", { attrs: { $mapSet: { key: "color", value: "red" } } }, { id: 1 }, { strict: false });
     expect(mapSet.query).toBe("UPDATE t SET attrs[?] = ? WHERE id = ?");
     expect(mapSet.params).toEqual(["color", "red", 1]);
 
-    const listSet = buildUpdateQuery("t", { items: { $listSetIndex: { index: 0, value: "first" } } }, { id: 1 });
+    const listSet = buildUpdateQuery("t", { items: { $listSetIndex: { index: 0, value: "first" } } }, { id: 1 }, { strict: false });
     expect(listSet.query).toBe("UPDATE t SET items[?] = ? WHERE id = ?");
     expect(listSet.params).toEqual([0, "first", 1]);
   });
@@ -114,34 +114,34 @@ describe("buildUpdateQuery", () => {
   });
 
   it("rejects unknown/typo'd $-prefixed update operators instead of silently writing them as literals", () => {
-    expect(() => buildUpdateQuery("t", { tags: { $apend: "x" } }, { id: 1 })).toThrow(CassqlUnsupportedError);
-    expect(() => buildUpdateQuery("t", { meta: { $unknown: 1 } }, { id: 1 })).toThrow(CassqlUnsupportedError);
+    expect(() => buildUpdateQuery("t", { tags: { $apend: "x" } }, { id: 1 }, { strict: false })).toThrow(CassqlUnsupportedError);
+    expect(() => buildUpdateQuery("t", { meta: { $unknown: 1 } }, { id: 1 }, { strict: false })).toThrow(CassqlUnsupportedError);
   });
 
   it("supports $raw as an explicit escape hatch for literal values", () => {
-    const raw = buildUpdateQuery("t", { meta: { $raw: { a: 1 } } }, { id: 1 });
+    const raw = buildUpdateQuery("t", { meta: { $raw: { a: 1 } } }, { id: 1 }, { strict: false });
     expect(raw.query).toBe("UPDATE t SET meta = ? WHERE id = ?");
     expect(raw.params).toEqual([{ a: 1 }, 1]);
   });
 
   it("validates $inc and $listSetIndex operands", () => {
-    expect(() => buildUpdateQuery("t", { c: { $inc: "x" } }, { id: 1 })).toThrow(CassqlValidationError);
-    expect(() => buildUpdateQuery("t", { items: { $listSetIndex: { index: -1, value: 1 } } }, { id: 1 })).toThrow(
+    expect(() => buildUpdateQuery("t", { c: { $inc: "x" } }, { id: 1 }, { strict: false })).toThrow(CassqlValidationError);
+    expect(() => buildUpdateQuery("t", { items: { $listSetIndex: { index: -1, value: 1 } } }, { id: 1 }, { strict: false })).toThrow(
       CassqlValidationError
     );
-    expect(() => buildUpdateQuery("t", { items: { $listSetIndex: { index: 1.5, value: 1 } } }, { id: 1 })).toThrow(
+    expect(() => buildUpdateQuery("t", { items: { $listSetIndex: { index: 1.5, value: 1 } } }, { id: 1 }, { strict: false })).toThrow(
       CassqlValidationError
     );
   });
 
   it("rejects NaN/Infinity for $inc", () => {
-    expect(() => buildUpdateQuery("t", { c: { $inc: NaN } }, { id: 1 })).toThrow(CassqlValidationError);
-    expect(() => buildUpdateQuery("t", { c: { $inc: Infinity } }, { id: 1 })).toThrow(CassqlValidationError);
-    expect(() => buildUpdateQuery("t", { c: { $inc: -Infinity } }, { id: 1 })).toThrow(CassqlValidationError);
+    expect(() => buildUpdateQuery("t", { c: { $inc: NaN } }, { id: 1 }, { strict: false })).toThrow(CassqlValidationError);
+    expect(() => buildUpdateQuery("t", { c: { $inc: Infinity } }, { id: 1 }, { strict: false })).toThrow(CassqlValidationError);
+    expect(() => buildUpdateQuery("t", { c: { $inc: -Infinity } }, { id: 1 }, { strict: false })).toThrow(CassqlValidationError);
   });
 
   it("supports bigint $inc in query params (coerced to Long at execute time)", () => {
-    const { params } = buildUpdateQuery("t", { hits: { $inc: 5n } }, { id: 1 });
+    const { params } = buildUpdateQuery("t", { hits: { $inc: 5n } }, { id: 1 }, { strict: false });
     expect(params[0]).toBe(5n);
   });
 
@@ -222,10 +222,10 @@ describe("buildBatchQuery", () => {
 
 describe("list $append/$prepend scalar wrapping", () => {
   it("wraps a single scalar into an array", () => {
-    expect(buildUpdateQuery("t", { tags: { $append: "b" } }, { id: 1 }).params[0]).toEqual(["b"]);
-    expect(buildUpdateQuery("t", { tags: { $prepend: "b" } }, { id: 1 }).params[0]).toEqual(["b"]);
+    expect(buildUpdateQuery("t", { tags: { $append: "b" } }, { id: 1 }, { strict: false }).params[0]).toEqual(["b"]);
+    expect(buildUpdateQuery("t", { tags: { $prepend: "b" } }, { id: 1 }, { strict: false }).params[0]).toEqual(["b"]);
   });
   it("keeps arrays as-is", () => {
-    expect(buildUpdateQuery("t", { tags: { $append: ["a", "b"] } }, { id: 1 }).params[0]).toEqual(["a", "b"]);
+    expect(buildUpdateQuery("t", { tags: { $append: ["a", "b"] } }, { id: 1 }, { strict: false }).params[0]).toEqual(["a", "b"]);
   });
 });
