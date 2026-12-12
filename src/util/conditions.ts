@@ -42,7 +42,12 @@ export type Primitive =
   | types.InetAddress
   | types.Long
   | types.BigDecimal
-  | types.Integer;
+  | types.Integer
+  | types.Tuple
+  /** Frozen collection values (equality on a `frozen<list|set|map>` column). */
+  | readonly Primitive[]
+  | ReadonlySet<Primitive>
+  | ReadonlyMap<Primitive, Primitive>;
 
 export type ConditionValue =
   | Primitive
@@ -128,6 +133,10 @@ export function buildConditionClauses(conditions: Conditions, params: unknown[],
   for (const [field, condition] of Object.entries(conditions)) {
     if (field === "$token") continue; // handled separately below
     const col = column(field, "condition column");
+    if (condition === undefined) {
+      // Never skip it: dropping the clause would silently widen the query.
+      throw new CassqlValidationError(`Condition value for "${field}" is undefined; pass a value or remove the key`);
+    }
 
     if (isOperatorObject(condition)) {
       if (strict && !isTrustedOperator(condition)) {
@@ -149,6 +158,9 @@ export function buildConditionClauses(conditions: Conditions, params: unknown[],
               `$in operator on "${field}" exceeds the maximum of ${maxIn} values (got ${value.length})`
             );
           }
+          if (value.some((v) => v === undefined)) {
+            throw new CassqlValidationError(`$in operator on "${field}" must not contain undefined values`);
+          }
           clauses.push(`${col} IN (${value.map(() => "?").join(", ")})`);
           for (const v of value) params.push(v);
           continue;
@@ -156,6 +168,9 @@ export function buildConditionClauses(conditions: Conditions, params: unknown[],
         const cql = SIMPLE_OPERATORS[op];
         if (!cql) {
           throw new CassqlUnsupportedError(`Unsupported operator "${op}" on column "${field}"`);
+        }
+        if (value === undefined) {
+          throw new CassqlValidationError(`${op} operator on "${field}" requires a value, got undefined`);
         }
         clauses.push(`${col} ${cql} ?`);
         params.push(value);
@@ -176,6 +191,9 @@ export function buildConditionClauses(conditions: Conditions, params: unknown[],
     }
     if (token.value.length > maxIn) {
       throw new CassqlValidationError(`$token.value exceeds the maximum of ${maxIn} values`);
+    }
+    if (token.value.some((v) => v === undefined)) {
+      throw new CassqlValidationError("$token.value must not contain undefined values");
     }
     const cql = SIMPLE_OPERATORS[token.op];
     if (!cql) {

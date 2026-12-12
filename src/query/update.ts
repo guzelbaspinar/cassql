@@ -19,6 +19,7 @@ import { BuiltQuery } from "./select";
  *  - $prepend: add element(s) to the front of a list        -> col = ? + col
  *  - $add: add element(s) to a set, or merge entries into a map -> col = col + ?
  *  - $remove: remove element(s) from a list/set, or remove keys from a map -> col = col - ?
+ *    ($append / $prepend / $add / $remove wrap a single scalar element into a collection of one)
  *  - $inc: increment a counter (or numeric column) by N (N may be negative) -> col = col + ?
  *  - $mapSet: set a single key of a map column               -> col[?] = ?
  *  - $listSetIndex: set a single index of a list column       -> col[?] = ?
@@ -52,7 +53,10 @@ function isPlainMutationObject(value: unknown): value is Record<string, unknown>
   return value !== null && typeof value === "object" && !Array.isArray(value) && !(value instanceof Date) && !Buffer.isBuffer(value);
 }
 
-/** A single scalar list element is wrapped into an array; arrays/Sets/Maps pass through. */
+/**
+ * A single scalar collection element is wrapped into an array (a list / set of one);
+ * arrays, Sets, Maps and plain objects (map entries) pass through.
+ */
 function wrapScalar(v: unknown): unknown {
   if (v === null || v === undefined || Array.isArray(v) || v instanceof Set || v instanceof Map) return v;
   if (typeof v === "object" && (Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null)) return v;
@@ -92,10 +96,10 @@ function buildSetClause(field: string, value: UpdateValue, params: unknown[], st
       params.push(wrapScalar(opValue));
       return `${col} = ? + ${col}`;
     case "$add":
-      params.push(opValue);
+      params.push(wrapScalar(opValue));
       return `${col} = ${col} + ?`;
     case "$remove":
-      params.push(opValue);
+      params.push(wrapScalar(opValue));
       return `${col} = ${col} - ?`;
     case "$inc": {
       if (
@@ -162,7 +166,7 @@ export function buildUpdateQuery(
   const ifExists = optBool("ifExists", o.ifExists);
   const strict = optBoolDefault("strict", o.strict, true);
   const condOpts: ConditionOptions = { strict, maxInListSize: o.maxInListSize };
-  if (ifExists && o.if) {
+  if (ifExists && o.if !== undefined) {
     throw new CassqlUnsupportedError("Use either options.ifExists or options.if, not both");
   }
 
@@ -177,13 +181,15 @@ export function buildUpdateQuery(
   let ifClause = "";
   if (ifExists) {
     ifClause = " IF EXISTS";
-  } else if (o.if) {
+  } else if (o.if !== undefined) {
     const ifParams: unknown[] = [];
     const clauses = buildConditionClauses(o.if, ifParams, condOpts);
-    if (clauses.length > 0) {
-      ifClause = ` IF ${clauses.join(" AND ")}`;
-      params.push(...ifParams);
+    if (clauses.length === 0) {
+      // An empty IF would silently turn a conditional (LWT) write into an unconditional one.
+      throw new CassqlValidationError("options.if must contain at least one condition (omit it for an unconditional write)");
     }
+    ifClause = ` IF ${clauses.join(" AND ")}`;
+    params.push(...ifParams);
   }
 
   const query = `UPDATE ${table}${using} SET ${setClauses.join(", ")}${where}${ifClause}`;

@@ -237,10 +237,10 @@ describe("Model", () => {
       () => {
         order.push("onEnd");
       },
-      { autoPage: false }
+      {}
     );
     expect(order).toEqual(["start 1", "end 1", "start 2", "end 2", "onEnd"]);
-    expect(client.stream.mock.calls[0][2]).toMatchObject({ autoPage: false });
+    expect(client.stream.mock.calls[0][2]).toMatchObject({ autoPage: true });
   });
 
   it("stream() rejects when onRead is not a function", async () => {

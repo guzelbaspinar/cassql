@@ -7,6 +7,8 @@
  * Skipped unless CASSQL_LIVE is set. Touches ONLY the keyspace `security`
  * (CREATE KEYSPACE IF NOT EXISTS + DROP/CREATE of its own tables).
  *
+ * The "2.1.0" block covers the findings of the cassql-tester live run against 2.0.0.
+ *
  * POST-FIX (2.0.0) expectations: every finding is either rejected client-side (nothing
  * reaches the driver) or behaves correctly on the server. `strict` is on by default (2.0.0);
  * the SEC-01 "opt-out" cases intentionally show what `strict: false` still allows.
@@ -110,6 +112,7 @@ describe.skipIf(!LIVE)(`live Cassandra (${LIVE}) — keyspace "${KS}"`, () => {
       big: "pk int, ck int, v text, PRIMARY KEY (pk, ck)",
       nonreserved: "id int PRIMARY KEY, key text, timestamp text, ttl text, values text, exists text, filtering text, counter text",
       tenant_data: "tenant text, id int, secret text, PRIMARY KEY (tenant, id)",
+      bigints: "id int PRIMARY KEY, bi bigint, lb list<bigint>, mb map<text,bigint>, tags set<text>",
     };
     for (const [t, def] of Object.entries(tables)) {
       await real.execute(`DROP TABLE IF EXISTS ${KS}.${t}`);
@@ -467,11 +470,11 @@ describe.skipIf(!LIVE)(`live Cassandra (${LIVE}) — keyspace "${KS}"`, () => {
     // cassql's list (src/util/identifiers.ts): Cassandra-docs reserved words ∪ what servers reject.
     const LIST = [
       "add", "allow", "alter", "and", "ann", "apply", "asc", "authorize", "batch", "begin", "by",
-      "cast", "columnfamily", "create", "default", "delete", "desc", "describe", "drop", "entries", "execute",
+      "cast", "columnfamily", "concurrency", "create", "default", "delete", "desc", "describe", "drop", "entries", "execute",
       "from", "full", "grant", "if", "in", "index", "infinity", "insert", "into", "is",
       "keyspace", "limit", "materialized", "mbean", "mbeans", "modify", "nan", "norecursive",
       "not", "null", "of", "on", "or", "order", "primary", "rename", "replace", "revoke",
-      "schema", "select", "set", "table", "to", "token", "truncate", "unlogged", "unset",
+      "schema", "scylla_timeuuid_list_index", "select", "set", "table", "to", "token", "truncate", "unlogged", "unset",
       "update", "use", "using", "view", "where", "with",
     ];
     // Other CQL keywords (non-reserved in Cassandra) — a server that reserves any of them would
@@ -574,5 +577,111 @@ describe.skipIf(!LIVE)(`live Cassandra (${LIVE}) — keyspace "${KS}"`, () => {
     await expectRejectedLocally("SEC-12", "delete({$token})", () =>
       M("ts_cells").delete({ $token: { columns: ["id"], op: "$gt", value: [0] } } as any)
     );
+  });
+
+  // ------------------------------------------------------------------ 2.1.0 (cassql-tester findings)
+  describe("2.1.0 fixes", () => {
+    const B = () => M("bigints");
+
+    it("3.1: a bigint outside int64 is rejected locally; both int64 bounds round-trip", async () => {
+      await expectRejectedLocally("T21-3.1", "update({ bi: 2^64+5 })", () => B().update({ bi: 2n ** 64n + 5n }, { id: 91 }));
+      await expectRejectedLocally("T21-3.1", "find({ bi: 2^63 })", () => B().find({ id: 91, bi: 2n ** 63n }, [], { allowFiltering: true }));
+      await expectRejectedLocally("T21-3.1", "update({ lb: [2^63] })", () => B().update({ lb: [2n ** 63n] }, { id: 91 }));
+      await B().update({ bi: 2n ** 63n - 1n, lb: [-(2n ** 63n)] }, { id: 91 });
+      const row = await one(`SELECT bi, lb FROM ${KS}.bigints WHERE id = 91`);
+      expect(String(row?.bi)).toBe(String(2n ** 63n - 1n));
+      expect(String(row?.lb?.[0])).toBe(String(-(2n ** 63n)));
+    });
+
+    it("3.2: with the driver's encoding.useBigIntAsLong, native bigint binds (and reads back as bigint)", async () => {
+      const bigClient = new cassandra.Client({
+        contactPoints: [LIVE as string],
+        localDataCenter: process.env.CASSQL_LIVE_DC ?? "datacenter1",
+        encoding: { useBigIntAsLong: true },
+      });
+      try {
+        const BM = new Model(`${KS}.bigints`, bigClient);
+        await BM.insert({ id: 71, bi: 42n, lb: [1n, 2n] });
+        const rows = await BM.find({ id: 71 }, ["bi", "lb"]);
+        evidence.push({ id: "T21-3.2", scenario: "useBigIntAsLong insert + find", calls: [], outcome: serialize(rows) });
+        expect(rows[0]?.bi).toBe(42n);
+        expect(rows[0]?.lb).toEqual([1n, 2n]);
+        await expect(BM.update({ bi: 2n ** 63n }, { id: 71 })).rejects.toBeInstanceOf(CassqlValidationError);
+      } finally {
+        await bigClient.shutdown();
+      }
+    });
+
+    it("4-E: bigint inside a plain object (map<text,bigint>) binds", async () => {
+      await B().update({ mb: { a: 5n } }, { id: 92 });
+      await B().update({ mb: upd.add({ b: 6n }) }, { id: 92 });
+      const row = await one(`SELECT mb FROM ${KS}.bigints WHERE id = 92`);
+      expect(String(row?.mb?.a)).toBe("5");
+      expect(String(row?.mb?.b)).toBe("6");
+    });
+
+    it("4-F: upd.add / upd.remove accept a single set element", async () => {
+      await B().update({ tags: upd.add("x") }, { id: 93 });
+      await B().update({ tags: upd.add(["y", "z"]) }, { id: 93 });
+      await B().update({ tags: upd.remove("y") }, { id: 93 });
+      const row = await one(`SELECT tags FROM ${KS}.bigints WHERE id = 93`);
+      expect([...(row?.tags ?? [])].sort()).toEqual(["x", "z"]);
+    });
+
+    it("3.3: stream autoPage:false reads one page and resolves to the next pageState", async () => {
+      const first: number[] = [];
+      const r1 = await M("big").stream({ pk: 1 }, ["ck"], (row) => void first.push(row.ck as number), undefined, {
+        fetchSize: 10,
+        autoPage: false,
+      });
+      const second: number[] = [];
+      const r2 = await M("big").stream({ pk: 1 }, ["ck"], (row) => void second.push(row.ck as number), undefined, {
+        fetchSize: 10,
+        autoPage: false,
+        pageState: r1.pageState,
+      });
+      evidence.push({ id: "T21-3.3", scenario: "stream autoPage:false, two pages of 10", calls: [], outcome: { first, second, next: r2.pageState } });
+      expect(first).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+      expect(second).toEqual([10, 11, 12, 13, 14, 15, 16, 17, 18, 19]);
+      expect(typeof r2.pageState).toBe("string");
+    });
+
+    it("4-G / 4-H: stream maxRows rejects; invalid stream options are rejected locally", async () => {
+      const o = await record("T21-4-G", "stream 500 rows, maxRows 25", () => M("big").stream({ pk: 1 }, ["ck"], () => {}, undefined, { maxRows: 25 }));
+      expect(o.ok).toBe(false);
+      if (!o.ok) expect(o.error).toBeInstanceOf(CassqlValidationError);
+      await expectRejectedLocally("T21-4-G", 'stream({ readTimeout: "abc" })', () =>
+        M("big").stream({ pk: 1 }, ["ck"], () => {}, undefined, { readTimeout: "abc" as any })
+      );
+    });
+
+    it("4-A / 4-B: if: {} and columns: [] are rejected locally (no unconditional write / whole-row delete)", async () => {
+      await expectRejectedLocally("T21-4-A", "update(..., { if: {} })", () => M("users").update({ username: "x" }, { id: 5 }, { if: {} }));
+      await expectRejectedLocally("T21-4-A", "delete(..., { if: {} })", () => M("users").delete({ id: 5 }, { if: {} }));
+      await expectRejectedLocally("T21-4-B", "delete(..., { columns: [] })", () => M("users").delete({ id: 5 }, { columns: [] }));
+      expect((await one(`SELECT username FROM ${KS}.users WHERE id = 5`))?.username).toBe("u5");
+    });
+
+    it("4-C: insertOrThrow never overwrites an existing row", async () => {
+      const o = await record("T21-4-C", "insertOrThrow({ id: 1, username: 'mallory' }) on an existing row", () =>
+        M("users").insertOrThrow({ id: 1, username: "mallory" })
+      );
+      expect(o.ok).toBe(false);
+      if (!o.ok) expect(o.error.name).toBe("CassqlNotAppliedError");
+      expect((await one(`SELECT username FROM ${KS}.users WHERE id = 1`))?.username).toBe("alice");
+    });
+
+    it("batchExecute reports a conditional batch that was not applied", async () => {
+      const stmt = M("users").buildUpdate({ username: "x" }, { id: 6 }, { if: { username: "not-u6" } });
+      const r = await Model.batchExecute(recording(real), [stmt]);
+      evidence.push({ id: "T21-batch", scenario: "conditional batch whose IF fails", calls: [], outcome: serialize(r) });
+      expect(r.applied).toBe(false);
+      expect((await one(`SELECT username FROM ${KS}.users WHERE id = 6`))?.username).toBe("u6");
+    });
+
+    it("3.4 / 4-J: a leading-underscore name and an undefined condition are rejected locally", async () => {
+      await expectRejectedLocally("T21-3.4", 'find({ id: 1 }, ["_hidden"])', () => M("users").find({ id: 1 }, ["_hidden"]));
+      await expectRejectedLocally("T21-4-J", "find({ id: undefined })", () => M("users").find({ id: undefined }));
+    });
   });
 });

@@ -133,9 +133,10 @@ describe("Claim 3 — $or and unknown operators throw", () => {
     expect(buildSelectQuery("t", { a: deep }, [], { strict: false })).toEqual({ query: "SELECT * FROM t WHERE a = ?", params: [deep.$eq] });
   });
 
-  it("JSON __proto__ keys never mutate prototypes (they become a column name and fail server-side)", () => {
-    const q = buildSelectQuery("t", attacker('{"__proto__":{"$gt":1}}'), [], { strict: false });
-    expect(q.query).toBe("SELECT * FROM t WHERE __proto__ > ?");
+  it("JSON __proto__ keys never mutate prototypes (and are rejected as an identifier client-side)", () => {
+    expect(() => buildSelectQuery("t", attacker('{"__proto__":{"$gt":1}}'), [], { strict: false })).toThrow(
+      CassqlValidationError
+    );
     expect(({} as any).$gt).toBeUndefined();
   });
 });

@@ -1,6 +1,6 @@
 {
   "name": "@guzelbaspinar/cassql",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Secure, type-friendly, ORM-style Cassandra / ScyllaDB (CQL) query library for CJS, ESM, and TypeScript.",
   "keywords": [
     "cassandra",

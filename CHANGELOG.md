@@ -7,6 +7,77 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-12
+
+Fixes for the findings of an independent live test run of 2.0.0 (Cassandra 4.1 / 5.0 and
+ScyllaDB 2026.4, ESM and CJS).
+
+### Fixed
+
+- **A native `bigint` outside the int64 range was silently wrapped** (`2n ** 64n + 5n` was
+  written as `5`, and `WHERE bi = 2n ** 64n + 5n` matched the row with `bi = 5`). Such values now
+  throw `CassqlValidationError` before anything is sent, also inside lists, sets, maps and plain
+  objects. With the driver's `encoding.useBigIntAsVarint` they are passed through for `varint`
+  columns (for small varint values as well, enable `useBigIntAsLong` too, or pass `types.Integer`).
+  A circular bound value now throws `CassqlValidationError` instead of overflowing the stack.
+- **The driver's `encoding.useBigIntAsLong: true` broke every bigint bind** (cassql converted to
+  `Long`, which that mode rejects). cassql now leaves bigints to the driver in that mode.
+- A native `bigint` inside a plain object (a `map<text,bigint>` value, `upd.add({ b: 6n })`) is now
+  converted like one inside an array, Set or Map.
+- `stream(..., { autoPage: false })` read every page (the driver's `client.stream()` ignores
+  `autoPage`). It now reads exactly one page; see Added.
+- `stream` silently ignored `readTimeout`, `isIdempotent` and `pageState`, and did not validate
+  them. It now validates and forwards them like `find`.
+- `maxRows` without `autoPage` buffered a whole page (up to 5000 rows by default) before
+  rejecting. The page size is now capped at `maxRows + 1`.
+- Identifiers starting with `_` passed validation and failed on the server with a syntax error.
+  They are now rejected client-side (CQL identifiers start with a letter).
+- A logger without the methods cassql calls (`error` for `Model` / `batchExecute`, `info` for
+  `CassandraClient`) is rejected at construction. Before, a query failure surfaced as
+  `TypeError: this.logger.error is not a function` and the real error was lost.
+- A condition value of `undefined` (`{ id: undefined }`, an `undefined` operator operand or `$in`
+  element) throws `CassqlValidationError` instead of failing on the server with
+  `Invalid unset value`. It is never skipped, which would widen the query.
+- `upd.add` / `upd.remove` (and plain `$add` / `$remove`) wrap a single scalar into a collection
+  of one, like `upd.append` / `upd.prepend`. `upd.add("x")` used to fail in the driver.
+- `stream` and `batchExecute` errors now carry the driver message (unless `redactParams` is set),
+  like `find`; a batch error's `params` holds the combined bound values instead of `[]`.
+- `op.in` / `op.token` now freeze their copied arrays.
+
+### Changed
+
+- **`insertOrThrow` always sends `IF NOT EXISTS`.** Without `ifNotExists: true` it used to send a
+  plain `INSERT`, silently overwrite an existing row and never throw. An explicit
+  `ifNotExists` other than `true` now throws. Note: this is a lightweight transaction (Paxos),
+  so it costs more than a plain insert, and `using.timestamp` (which Cassandra refuses on
+  conditional writes) is now rejected client-side.
+- **An empty LWT `if: {}`** (update / delete) throws instead of silently becoming an
+  unconditional write. `if: null` is no longer ignored.
+- **`delete(..., { columns: [] })`** throws instead of deleting the whole row.
+- **`concurrency` and `scylla_timeuuid_list_index` are now reserved** (ScyllaDB cannot parse
+  them as column names), so the same code behaves the same on Cassandra and ScyllaDB, as with
+  `default` / `cast` / `ann` in 2.0.0. Compatibility note: a Cassandra table with a column named
+  `concurrency` can no longer be used through cassql's builders (use `raw` or rename the column).
+- `orderBy: { column: [] }` throws (`orderBy: []` still means no `ORDER BY`).
+- `stream` resolves to `{ pageState? }` instead of `undefined`.
+- `batchExecute` resolves to `{ applied, existing? }` instead of `undefined`, and validates and
+  forwards `readTimeout` / `isIdempotent` (they were ignored).
+- `findPage` / `stream` report the last page's `pageState` as `undefined` (the driver's `null`
+  used to leak through, and passing it back threw).
+
+### Added
+
+- `stream(..., { autoPage: false, fetchSize, pageState })` streams a single page and resolves to
+  the next `pageState`; `stream` also honours `maxRows` (rejects with `CassqlValidationError`).
+- `batchExecute` reports whether a conditional (LWT) batch was applied (`existing` lists every
+  returned row).
+- `onRead` is typed with the Model's row type. `Primitive` (condition values) accepts
+  `types.Tuple` and frozen collections (arrays, Sets, Maps). New exported types `StreamResult`
+  and `BatchResult`.
+- README: ScyllaDB notes (IN limit of 100 vs the default `maxInListSize` of 2000, future
+  timestamp limit, extra keywords, `[applied]` shape) and the server constraints cassql does not
+  check.
+
 ## [2.0.0] - 2026-12-12
 
 Security hardening release, based on an internal security review whose findings were verified

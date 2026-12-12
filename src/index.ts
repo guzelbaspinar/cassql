@@ -2,7 +2,17 @@ export { CassandraClient } from "./client";
 export type { Logger } from "./client";
 
 export { Model } from "./model";
-export type { Row, ExecOptions, FindResult, OnReadCallback, OnEndCallback, Statement, ModelOptions } from "./model";
+export type {
+  Row,
+  ExecOptions,
+  FindResult,
+  StreamResult,
+  BatchResult,
+  OnReadCallback,
+  OnEndCallback,
+  Statement,
+  ModelOptions,
+} from "./model";
 
 export type { Conditions, ConditionValue, ConditionOptions, TokenCondition, Primitive } from "./util/conditions";
 export { DEFAULT_MAX_IN_LIST_SIZE } from "./util/conditions";

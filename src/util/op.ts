@@ -48,7 +48,7 @@ function nonEmptyArray<T>(name: string, v: T[]): T[] {
   if (!Array.isArray(v) || v.length === 0) {
     throw new CassqlValidationError(`${name} requires a non-empty array, got ${describeInput(v)}`);
   }
-  return [...v];
+  return Object.freeze([...v]) as T[];
 }
 
 type RangeBounds = { gt?: Primitive; gte?: Primitive; lt?: Primitive; lte?: Primitive };
@@ -76,7 +76,7 @@ export const op = Object.freeze({
   lt: <T extends Primitive>(v: T) => trusted({ $lt: defined("op.lt", v) }),
   /** `col <= ?` */
   lte: <T extends Primitive>(v: T) => trusted({ $lte: defined("op.lte", v) }),
-  /** `col IN (?, ?, ...)` — the array is copied; its size is checked against `maxInListSize`. */
+  /** `col IN (?, ?, ...)` — the array is copied and frozen; its size is checked against `maxInListSize`. */
   in: <T extends Primitive>(values: T[]) => trusted({ $in: nonEmptyArray("op.in", values) }),
   /** `col CONTAINS ?` (list / set / map values) */
   contains: <T extends Primitive>(v: T) => trusted({ $contains: defined("op.contains", v) }),
@@ -123,9 +123,9 @@ export const upd = Object.freeze({
   append: (v: unknown) => trusted({ $append: defined("upd.append", v) }),
   /** list: `col = ? + col` */
   prepend: (v: unknown) => trusted({ $prepend: defined("upd.prepend", v) }),
-  /** set / map: `col = col + ?` */
+  /** set / map: `col = col + ?` (a single set element is wrapped into a set of one) */
   add: (v: unknown) => trusted({ $add: defined("upd.add", v) }),
-  /** list / set / map: `col = col - ?` */
+  /** list / set / map: `col = col - ?` (a single element / map key is wrapped into a collection of one) */
   remove: (v: unknown) => trusted({ $remove: defined("upd.remove", v) }),
   /** counter: `col = col + ?` (negative to decrement) */
   inc: (n: number | bigint) => {
